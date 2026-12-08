@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 12),
+    "version": (1, 3, 13),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1650,7 +1650,7 @@ class PE_OT_import_json(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
-def native_nodes(context):
+def native_nodes(context, comparison=False):
     depsgraph = context.evaluated_depsgraph_get()
     nodes, materials = [], {}
     session = ModelTextureSession()
@@ -1660,11 +1660,8 @@ def native_nodes(context):
             return None
         key = mat.as_pointer()
         if key not in materials:
-            bsdf = find_principled_bsdf(mat)
+            # Same color source as the DH standard-material exporter.
             rgba = list(mat.diffuse_color)
-            if bsdf:
-                rgba = list(bsdf.inputs['Base Color'].default_value)
-                rgba[3] = bsdf.inputs['Alpha'].default_value
             if not all(math.isfinite(c) for c in rgba):
                 raise ValueError(mat.name + '：材质颜色异常')
             data = {'name': mat.name, 'rgba': [max(0, min(1, c)) for c in rgba]}
@@ -1709,6 +1706,18 @@ def native_nodes(context):
     finally:
         _MODEL_TEXTURE_SESSION.reset(token)
         session.clear()
+    if comparison:
+        if not nodes or any(not node['material'] or not all(node['material'].get(k) for k in (
+                'diffuse_texture', 'bump_texture', 'orm_texture')) for node in nodes):
+            raise ValueError('材质对照需要每个选中的网格都有底色、法线、ORM 三张贴图。')
+        variants = []
+        for tag, omit in (('Base', ('bump_texture', 'orm_texture')),
+                          ('BaseNormal', ('orm_texture',)), ('BaseNormalORM', ())):
+            for node in nodes:
+                # New diagnostic paths: never change existing normal-import bindings.
+                material = {k: v for k, v in node['material'].items() if k not in omit}
+                variants.append(dict(node, name='__PE_AB_' + tag + '/' + node['name'], material=material))
+        return variants
     return nodes
 
 
@@ -1719,6 +1728,8 @@ class PE_OT_send_native(bpy.types.Operator):
     bl_idname = 'pe_bridge.send_native'
     bl_label = '导出选中到 PE'
     bl_description = '发送到 PE 原生桥接，在 PE 确认后才导入'
+
+    comparison: BoolProperty(name='材质对照', default=False, options={'SKIP_SAVE'})
 
     def execute(self, context):
         path = None
@@ -1739,7 +1750,7 @@ class PE_OT_send_native(bpy.types.Operator):
                 raise RuntimeError('检测到多个 PE 原生桥接窗口，请只保留一个目标 PE。')
             class CopyData(ctypes.Structure):
                 _fields_ = [('id', ctypes.c_size_t), ('size', W.DWORD), ('data', ctypes.c_void_p)]
-            node_data = native_nodes(context)
+            node_data = native_nodes(context, comparison=self.comparison)
             path = Path(tempfile.gettempdir()) / ('PENativeOffer_' + uuid.uuid4().hex + '.penb')
             with path.open('xb') as handle:
                 penb.write_package(handle, node_data)
@@ -1963,7 +1974,8 @@ class PE_PT_bridge_panel(bpy.types.Panel):
         native = layout.column(align=True)
         native.enabled = EXPORT_JOB is None
         native.label(text="原生静态网格测试（无 DH）")
-        native.operator("pe_bridge.send_native", icon="EXPORT")
+        native.operator("pe_bridge.send_native", icon="EXPORT").comparison = False
+        native.operator("pe_bridge.send_native", text="发送材质 A/B 对照（仅测试场景）").comparison = True
         native.operator("pe_bridge.receive_native", icon="IMPORT")
         prefs = addon_prefs()
         layout.prop(prefs, "legacy_dh_enabled")
