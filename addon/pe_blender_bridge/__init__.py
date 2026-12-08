@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 2, 0),
+    "version": (1, 3, 1),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through DH.dll",
@@ -10,19 +10,29 @@ bl_info = {
 
 import json
 import hashlib
-import math
 import os
 import shutil
 import subprocess
 import tempfile
 import time
+import math
+from contextvars import ContextVar
+import itertools
+import textwrap
+import importlib
+import sys
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Matrix
 
+
+_pevc_spec = importlib.util.spec_from_file_location(__name__ + ".pevc", Path(__file__).with_name("pevc.py"))
+pevc = importlib.util.module_from_spec(_pevc_spec)
+_pevc_spec.loader.exec_module(pevc)
+pevc.ADDON_ID = __name__
 
 DEFAULT_DH_DLL = ""
 DEFAULT_TEXTURE_CACHE_DIR = str(Path(tempfile.gettempdir()) / "pe_blender_texture_cache")
@@ -149,7 +159,42 @@ def path_is_inside(path, directory):
         return False
 
 
+_MODEL_TEXTURE_SESSION = ContextVar('pe_model_texture_session', default=None)
+
+
+class ModelTextureSession:
+    """Successful results live only for this scene writer's lifetime."""
+    def __init__(self):
+        self.images = {}
+        self.materials = {}
+
+    def material(self, material):
+        key = material.as_pointer() if material is not None else 0
+        if key not in self.materials:
+            token = _MODEL_TEXTURE_SESSION.set(self)
+            try:
+                self.materials[key] = export_material(material)
+            finally:
+                _MODEL_TEXTURE_SESSION.reset(token)
+        return self.materials[key]
+
+    def clear(self):
+        self.images.clear()
+        self.materials.clear()
+
+
 def cache_image_file(image):
+    session = _MODEL_TEXTURE_SESSION.get()
+    if session is None or image is None:
+        return cache_image_file_uncached(image)
+    # Image datablock identity distinguishes separate packed/generated contents.
+    key = image.as_pointer()
+    if key not in session.images:
+        session.images[key] = cache_image_file_uncached(image)
+    return session.images[key]
+
+
+def cache_image_file_uncached(image):
     if image is None:
         return ""
 
@@ -507,109 +552,419 @@ def export_scene_dict(selected_only):
     }
 
 
-def vertex_cache_dir():
-    prefs = addon_prefs()
-    configured = getattr(prefs, "vertex_cache_dir", "") if prefs else ""
-    if configured and configured.strip():
-        return Path(bpy.path.abspath(configured.strip()))
-    if Path(DEFAULT_VERTEX_CACHE_DIR).is_dir():
-        return Path(DEFAULT_VERTEX_CACHE_DIR)
-    return Path(tempfile.gettempdir()) / "pe_vertex_cache"
+EXPORT_JOB = None
+EXPORT_REPORT = '尚未检查'
 
 
-def vertex_cache_fps():
-    prefs = addon_prefs()
-    override = int(getattr(prefs, "vertex_cache_fps", 0)) if prefs else 0
-    if override > 0:
-        return override
-    return max(1, int(bpy.context.scene.render.fps))
+def texture_warnings(obj):
+    warnings = []
+    for slot in obj.material_slots:
+        material = slot.material
+        if not material or not material.use_nodes: continue
+        for node in material.node_tree.nodes:
+            image = getattr(node, 'image', None)
+            if not image or image.source in {'GENERATED','VIEWER'} or image.packed_file or image.packed_files:
+                continue
+            filename = bpy.path.abspath(image.filepath, library=image.library)
+            if image.source == 'TILED':
+                paths = [filename.replace('<UDIM>', str(t.number)).replace('<UVTILE>', 'u%d_v%d' % ((t.number-1001)%10+1,(t.number-1001)//10+1)) for t in image.tiles]
+            else: paths = [filename]
+            for path in paths:
+                if not path or not Path(path).is_file(): warnings.append(obj.name+'：找不到贴图 '+(path or image.name))
+    return list(dict.fromkeys(warnings))
 
 
-def vertex_cache_frame_range():
-    scene = bpy.context.scene
-    prefs = addon_prefs()
-    use_preview = bool(getattr(prefs, "vertex_cache_use_preview_range", False)) if prefs else False
-    if use_preview and scene.use_preview_range:
-        return int(scene.frame_preview_start), int(scene.frame_preview_end)
-    return int(scene.frame_start), int(scene.frame_end)
+def check_export_steps(objects, errors, warnings):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    for index, obj in enumerate(objects):
+        yield index/max(1,len(objects)), '检查 %d/%d · %s' % (index+1,len(objects),obj.name)
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = None
+        try:
+            if not all(math.isfinite(v) for row in obj.matrix_world for v in row):
+                errors.append(obj.name+'：变换矩阵包含异常数值')
+            mesh = evaluated.to_mesh(preserve_all_data_layers=True,depsgraph=depsgraph)
+            mesh.calc_loop_triangles()
+            if not mesh.vertices or not mesh.loop_triangles: errors.append(obj.name+'：没有有效三角网格')
+            collections = [('顶点',(v.co for v in mesh.vertices)),('法线',(n.vector for n in mesh.corner_normals))]
+            collections.extend(('UV '+layer.name,(v.uv for v in layer.data)) for layer in mesh.uv_layers)
+            for title, values in collections:
+                for i, vector in enumerate(values):
+                    if not all(math.isfinite(float(v)) for v in vector):
+                        errors.append(obj.name+'：'+title+'包含 NaN/无穷数值（索引 %d）'%i)
+                        break
+                    if i%4096 == 0: yield index/max(1,len(objects)), '检查 · '+obj.name+' · '+title
+        except Exception as exc:
+            errors.append(obj.name+'：网格检查失败 '+str(exc))
+        finally:
+            if mesh is not None: evaluated.to_mesh_clear()
+        warnings.extend(texture_warnings(obj))
 
 
-def pe_cache_point(co):
-    return (co.x, co.z, -co.y)
+def validate_export_objects(objects):
+    objects = [o for o in objects if o.type == 'MESH']
+    errors, warnings = [], []
+    for _ in check_export_steps(objects, errors, warnings): pass
+    save_export_report(errors,warnings)
+    return objects,errors,warnings
 
 
-def collect_vertex_cache_frame(obj, depsgraph):
-    obj_eval = obj.evaluated_get(depsgraph)
-    mesh = obj_eval.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+def save_export_report(errors,warnings):
+    global EXPORT_REPORT
+    EXPORT_REPORT = '\n'.join(['错误：%d；警告：%d'%(len(errors),len(warnings))]+errors+warnings)
+    text = bpy.data.texts.get('PE_导出检查报告') or bpy.data.texts.new('PE_导出检查报告')
+    text.clear()
+    text.write(EXPORT_REPORT)
+
+
+class ModelExportJob:
+    def __init__(self, objects, target=None):
+        self.objects = objects
+        self.target = target
+        self.temp = tempfile.TemporaryDirectory(prefix='pe_blender_')
+        self.path = str(Path(self.temp.name)/'scene.json')
+        self.errors, self.warnings = [], []
+        self.stage = '写出'
+        self.fraction = 0.0
+        self.label = '准备写出并检查'
+        self.cancel_requested = False
+        self.process = None
+        self.logs = None
+        self.listener_stopped = False
+        self.closed = False
+        save_export_report([], [])
+        self.steps = write_scene_steps(self.path,objects,self.warnings)
+
+    @property
+    def cancellable(self): return self.process is None
+
+    def tick(self):
+        if self.cancel_requested and self.cancellable: return 'CANCELLED'
+        if self.process is not None:
+            if self.process.poll() is None: return None
+            self.logs.seek(0)
+            message = self.logs.read().decode('utf-8-sig',errors='replace')
+            if self.process.returncode: raise RuntimeError(message or 'PE 桥接失败')
+            return 'FINISHED'
+        try:
+            fraction,self.label = next(self.steps)
+            self.fraction = fraction
+            return None
+        except StopIteration:
+            if self.stage == '写出':
+                save_export_report(self.errors,self.warnings)
+                self.stage = '提交'
+                self.label = '准备提交 · 此时仍可取消'
+                return None
+            if self.target:
+                # Preserve existing destination on cancellation or failed write.
+                staging = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=str(Path(self.target).parent),delete=False) as output:
+                        staging = output.name
+                        with open(self.path,'rb') as source: shutil.copyfileobj(source,output)
+                    os.replace(staging,self.target)
+                finally:
+                    if staging and os.path.exists(staging): os.remove(staging)
+                return 'FINISHED'
+            bridge,dh = bridge_paths()
+            suppress_listener_dialogs(3600)
+            self.listener_stopped = True
+            stop_listener_process()
+            cleanup_stale_bridge_listeners()
+            env = os.environ.copy(); env['PE_DH_DLL'] = dh
+            self.logs = tempfile.TemporaryFile()
+            self.process = subprocess.Popen([bridge,'export','--dh',dh,'--input',self.path],
+                stdout=self.logs,stderr=self.logs,env=env,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            self.label = '等待 PE · 已提交，不可取消'
+            self.fraction = 1.0
+            return None
+
+    def close(self):
+        global LISTENER_SUPPRESS_UNTIL
+        if self.closed: return
+        self.closed = True
+        save_export_report(self.errors,self.warnings)
+        try:
+            self.steps.close()
+            if self.logs: self.logs.close()
+            self.temp.cleanup()
+        finally:
+            if self.listener_stopped:
+                LISTENER_SUPPRESS_UNTIL = time.time()+5
+                start_listener_process()
+
+
+class ExportTaskMixin:
+    def execute(self, context):
+        global EXPORT_JOB
+        if EXPORT_JOB is not None:
+            self.report({'WARNING'},'已有模型导出任务')
+            return {'CANCELLED'}
+        objects = [o for o in (context.selected_objects if self.selected_only else context.scene.objects) if o.type == 'MESH']
+        if not objects:
+            self.report({'WARNING'},'没有可导出的网格对象')
+            return {'CANCELLED'}
+        self._job = ModelExportJob(objects,getattr(self,'filepath',None))
+        EXPORT_JOB = self._job
+        self._timer = None
+        if bpy.app.background:
+            try:
+                while True:
+                    result = self._job.tick()
+                    if result: return self.finish(context,result)
+                    if self._job.process: time.sleep(.05)
+            except Exception as exc:
+                self._job.errors.append(str(exc))
+                self.report({'ERROR'},str(exc)); return self.finish(context,'CANCELLED')
+        self._timer = context.window_manager.event_timer_add(.03,window=context.window)
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self,context,event):
+        if event.type == 'ESC' and self._job.cancellable:
+            self._job.cancel_requested = True
+        if event.type not in {'TIMER','ESC'}: return {'PASS_THROUGH'}
+        try:
+            deadline = time.perf_counter() + 0.012
+            while True:
+                result = self._job.tick()
+                if result or self._job.process is not None or self._job.stage == '提交' or time.perf_counter() >= deadline:
+                    break
+            for window in context.window_manager.windows:
+                for area in window.screen.areas:
+                    if area.type == 'VIEW_3D': area.tag_redraw()
+            if result: return self.finish(context,result)
+        except Exception as exc:
+            self._job.errors.append(str(exc))
+            self.report({'ERROR'},str(exc)); return self.finish(context,'CANCELLED')
+        return {'RUNNING_MODAL'}
+
+    def finish(self,context,result):
+        global EXPORT_JOB
+        try:
+            self._job.close()
+        finally:
+            EXPORT_JOB = None
+            if self._timer: context.window_manager.event_timer_remove(self._timer)
+            if context.screen:
+                for area in context.screen.areas: area.tag_redraw()
+        if result == 'FINISHED':
+            self.report({'WARNING'} if self._job.warnings else {'INFO'},'已导出 %d 个模型；%d 条警告'%(len(self._job.objects),len(self._job.warnings)))
+        elif self._job.cancel_requested: self.report({'INFO'},'已取消，未发送到 PE')
+        return {result}
+
+
+class PE_OT_cancel_export(bpy.types.Operator):
+    bl_idname = 'pe_bridge.cancel_export'
+    bl_label = '取消导出'
+    def execute(self,context):
+        if EXPORT_JOB and EXPORT_JOB.cancellable: EXPORT_JOB.cancel_requested = True
+        return {'FINISHED'}
+
+
+class PE_OT_export_report(bpy.types.Operator):
+    bl_idname = 'pe_bridge.export_report'
+    bl_label = '导出检查报告'
+    page: IntProperty(name='页码', default=1, min=1)
+
+    def invoke(self, context, event):
+        text = bpy.data.texts.get('PE_导出检查报告')
+        report = text.as_string() if text else EXPORT_REPORT
+        self._lines = []
+        for line in report.splitlines():
+            self._lines.extend(textwrap.wrap(line, width=48, replace_whitespace=False) or [''])
+        self.page = 1
+        return context.window_manager.invoke_props_dialog(self, width=620)
+
+    def draw(self, context):
+        lines = getattr(self, '_lines', ['尚未检查'])
+        pages = max(1, (len(lines)+13)//14)
+        page = min(self.page, pages)
+        row = self.layout.row(align=True)
+        row.prop(self, 'page')
+        row.label(text='第 %d / %d 页' % (page, pages))
+        box = self.layout.box()
+        for line in lines[(page-1)*14:page*14]:
+            box.label(text=line)
+        self.layout.label(text='写出遇到错误即停止；报告仅包含已处理部分。')
+
+    def execute(self, context):
+        return {'FINISHED'}
+
+
+def available_memory_bytes():
+    if os.name == 'nt':
+        try:
+            import ctypes
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [('length', ctypes.c_uint32), ('load', ctypes.c_uint32)] + [
+                    (name, ctypes.c_uint64) for name in
+                    ('total_phys','avail_phys','total_page','avail_page','total_virtual','avail_virtual','extended')]
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return status.avail_phys
+        except (AttributeError, OSError):
+            pass
+    return None
+
+
+class AdaptiveJsonBatch:
+    """Bound temporary memory and tune against observed single-thread throughput."""
+    def __init__(self):
+        memory = available_memory_bytes()
+        # Conservative estimate for batch lists, numbers and encoded text together.
+        budget = min(32 * 1024**2, memory // 256) if memory is not None else 4 * 1024**2
+        self.limit = max(512, min(65536, budget // 512))
+        self.size = min(self.limit, 4096 if (os.cpu_count() or 1) >= 4 else 1024)
+
+    def observe(self, elapsed):
+        # Aim at 8 ms per batch; allow only gradual growth to avoid UI stalls.
+        ratio = max(0.5, min(1.5, 0.008 / max(elapsed, 0.000001)))
+        self.size = max(512, min(self.limit, int(self.size * ratio)))
+
+
+def stream_object_json(handle, obj, depsgraph, textures=None):
+    """Write mesh collections directly, yielding every 2048 values to the UI."""
+    label = object_path(obj)
+    def dump(value):
+        handle.write(json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False))
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    batching = AdaptiveJsonBatch()
+    def array(values, total, stage):
+        handle.write('[')
+        iterator = iter(values)
+        written = 0
+        while True:
+            started = time.perf_counter()
+            batch = list(itertools.islice(iterator, batching.size))
+            if not batch: break
+            try:
+                encoded = encoder.encode(batch)
+            except (ValueError, TypeError) as exc:
+                for offset, value in enumerate(batch):
+                    try: encoder.encode(value)
+                    except (ValueError, TypeError) as detail:
+                        raise ValueError('%s 索引 %d：%s' % (stage,written+offset,detail)) from detail
+                raise exc
+            if written: handle.write(',')
+            handle.write(encoded[1:-1])
+            written += len(batch)
+            del batch, encoded
+            batching.observe(time.perf_counter() - started)
+            yield stage, written / max(1,total)
+        handle.write(']')
+        yield stage, 1.0
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
     try:
         mesh.calc_loop_triangles()
-        matrix = obj_eval.matrix_world
-        points = []
-        for vertex in mesh.vertices:
-            co = matrix @ vertex.co
-            points.extend(pe_cache_point(co))
-
-        faces = []
-        for tri in mesh.loop_triangles:
-            faces.extend(int(index) for index in tri.vertices)
-        return points, faces
+        triangles = mesh.loop_triangles
+        if not mesh.vertices or not triangles:
+            raise ValueError(label + '：没有可导出的三角网格')
+        matrix = matrix_to_3x4(pe_axis_matrix() @ obj.matrix_world)
+        if not all(math.isfinite(v) for v in matrix):
+            raise ValueError(label + '：变换矩阵包含异常数值')
+        handle.write('{"name":'); dump(label)
+        handle.write(',"user_data":"","world_matrix":'); dump(matrix)
+        handle.write(',"mesh":{"vertices":')
+        yield from array(([v.co.x,v.co.y,v.co.z] for v in mesh.vertices), len(mesh.vertices), '顶点')
+        handle.write(',"faces":')
+        yield from array((list(t.vertices) for t in triangles), len(triangles), '三角面')
+        def normals():
+            for tri in triangles:
+                for index in tri.loops:
+                    normal = mesh.corner_normals[index].vector if hasattr(mesh, 'corner_normals') else mesh.loops[index].normal
+                    if normal.length == 0: normal = tri.normal
+                    yield list(normal)
+        handle.write(',"normals":')
+        yield from array(normals(), len(triangles)*3, '法线')
+        handle.write(',"uv_layers":[')
+        for channel, layer in enumerate(mesh.uv_layers):
+            if channel: handle.write(',')
+            handle.write('{"name":'); dump(layer.name)
+            handle.write(',"coords":')
+            yield from array((list(layer.data[i].uv) for t in triangles for i in t.loops), len(triangles)*3, 'UV '+layer.name)
+            handle.write(',"faces":')
+            yield from array(([i*3,i*3+1,i*3+2] for i in range(len(triangles))), len(triangles), 'UV 面')
+            handle.write('}')
+        handle.write('],"material_ids":')
+        yield from array((int(t.material_index)+1 for t in triangles), len(triangles), '材质索引')
+        handle.write(',"smooth_groups":')
+        yield from array((1 if mesh.polygons[t.polygon_index].use_smooth else 0 for t in triangles), len(triangles), '平滑组')
+        handle.write('},"material":')
+        material = obj.active_material
+        if material is None and obj.material_slots: material = obj.material_slots[0].material
+        dump(textures.material(material) if textures is not None else export_material(material))
+        handle.write('}')
+    except Exception as exc:
+        raise ValueError(label + '：' + str(exc)) from exc
     finally:
-        obj_eval.to_mesh_clear()
+        evaluated.to_mesh_clear()
 
 
-def export_vertex_cache_file(obj, filepath):
-    if obj is None or obj.type != "MESH":
-        raise RuntimeError("请选择一个带动画的网格对象")
-
-    frame_start, frame_end = vertex_cache_frame_range()
-    if frame_end < frame_start:
-        raise RuntimeError("点缓存结束帧不能小于开始帧")
-
-    scene = bpy.context.scene
-    original_frame = scene.frame_current
-    frames = []
-    base_faces = None
-    base_point_count = None
-
+def write_scene_steps(path, objects, warnings=None):
+    textures = ModelTextureSession()
+    stream = _write_scene_steps(path, objects, warnings, textures)
     try:
-        for frame in range(frame_start, frame_end + 1):
-            scene.frame_set(frame)
-            bpy.context.view_layer.update()
-            depsgraph = bpy.context.evaluated_depsgraph_get()
-            points, faces = collect_vertex_cache_frame(obj, depsgraph)
-            point_count = len(points) // 3
-            if base_point_count is None:
-                base_point_count = point_count
-                base_faces = faces
-            elif point_count != base_point_count:
-                raise RuntimeError("点缓存拓扑变化：第 %d 帧顶点数不同" % frame)
-            elif faces != base_faces:
-                raise RuntimeError("点缓存拓扑变化：第 %d 帧三角面索引不同" % frame)
-            frames.append(points)
+        yield from stream
     finally:
-        scene.frame_set(original_frame)
-        bpy.context.view_layer.update()
+        stream.close()
+        textures.clear()
 
-    if not frames or base_point_count is None or not base_faces:
-        raise RuntimeError("没有采样到点缓存数据")
 
-    filepath = Path(filepath)
-    filepath.parent.mkdir(parents=True, exist_ok=True)
-    face_count = len(base_faces) // 3
-    with filepath.open("w", encoding="utf-8", newline="\n") as handle:
-        handle.write("PEVCACHE 1\n")
-        handle.write("pcount %d\n" % base_point_count)
-        handle.write("faceCount %d\n" % face_count)
-        handle.write("fps %d\n" % vertex_cache_fps())
-        handle.write("faces\n")
-        handle.write(" ".join(str(index) for index in base_faces))
-        handle.write("\n")
-        handle.write("frames %d\n" % len(frames))
-        for index, points in enumerate(frames):
-            handle.write("frame %d\n" % index)
-            handle.write(" ".join(("%.6f" % value).rstrip("0").rstrip(".") if abs(value) > 1e-8 else "0" for value in points))
-            handle.write("\n")
-    return str(filepath), len(frames), base_point_count, face_count
+def _write_scene_steps(path, objects, warnings, textures):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    objects = [obj for obj in objects if obj.type == 'MESH']
+    stages = 7
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write('{"user_data":"Blender PostEngineer bridge","nodes":[')
+        for index, obj in enumerate(objects):
+            yield index/max(1,len(objects)), '%d/%d · %s · 写出并检查' % (index+1,len(objects),obj.name)
+            if warnings is not None:
+                warnings.extend(texture_warnings(obj))
+            if index: handle.write(',')
+            previous = None
+            stage_index = -1
+            total_stages = stages + 2*len(obj.data.uv_layers)
+            stream = stream_object_json(handle, obj, depsgraph, textures)
+            try:
+                for stage, fraction in stream:
+                    if stage != previous: stage_index += 1
+                    previous = stage
+                    fraction = (index + min(0.99, (stage_index+fraction)/total_stages))/max(1,len(objects))
+                    yield fraction, '%d/%d · %s · %s' % (index+1,len(objects),obj.name,stage)
+            finally:
+                stream.close()
+        handle.write(']}')
+    yield 1.0, '模型数据准备完成'
+
+
+def write_scene_json(path, objects, progress=None):
+    objects = [obj for obj in objects if obj.type == 'MESH']
+    for fraction, text in write_scene_steps(path, objects):
+        if progress: progress(fraction*len(objects),len(objects),text)
+    return len(objects)
+
+
+def export_models_to_pe(objects, progress=None):
+    with tempfile.TemporaryDirectory(prefix="pe_blender_") as temp_dir:
+        json_path = str(Path(temp_dir) / "scene.json")
+        count = write_scene_json(json_path, objects, progress)
+        if progress:
+            progress(0, 0, "正在启动 PE 桥接")
+        suppress_listener_dialogs(30.0)
+        stop_listener_process()
+        try:
+            cleanup_stale_bridge_listeners()
+            # No Python mesh DTO remains alive when the bridge starts.
+            run_bridge("export", input_path=json_path)
+        finally:
+            suppress_listener_dialogs(5.0)
+            start_listener_process()
+        return count
 
 
 def export_data_to_pe(data):
@@ -969,6 +1324,7 @@ def import_scene_dict(scene_data):
             obj.parent = parent
         obj.matrix_world = blender_axis_matrix() @ matrix_from_3x4(node.get("world_matrix"))
         created.append(obj)
+        del node, mesh_data, vertex_normals
 
     bpy.ops.object.select_all(action="DESELECT")
     for obj in created:
@@ -983,9 +1339,76 @@ def write_json(path, data):
         json.dump(data, handle, ensure_ascii=False, indent=2)
 
 
+def json_backend():
+    # Private pure-Python dependency, compatible with both Blender Python versions.
+    directory = str(Path(__file__).parent)
+    sys.path.insert(0, directory)
+    try:
+        return importlib.import_module("pe_bridge_ijson.backends.python")
+    finally:
+        sys.path.remove(directory)
+
+
+def iter_json_nodes(path, chunk_size=65536):
+    backend = json_backend()
+    with open(path, "r", encoding="utf-8-sig") as handle:
+        events = backend.parse(handle, use_float=True, buf_size=chunk_size)
+        first = next(events, None)
+        if first != ("", "start_map", None):
+            raise ValueError("模型 JSON 必须为对象")
+        found = False
+        in_nodes = False
+        builder = None
+        depth = 0
+        for prefix, event, value in events:
+            if prefix == "" and event == "map_key" and value == "nodes":
+                if found:
+                    raise ValueError("重复的 nodes 字段")
+                found = True
+                if next(events, None) != ("nodes", "start_array", None):
+                    raise ValueError("nodes 必须为数组")
+                in_nodes = True
+                continue
+            if in_nodes:
+                if builder is None:
+                    if prefix == "nodes" and event == "end_array":
+                        in_nodes = False
+                        continue
+                    if prefix != "nodes.item" or event != "start_map":
+                        raise ValueError("nodes 数组必须包含对象")
+                    builder = importlib.import_module("pe_bridge_ijson.common").ObjectBuilder()
+                builder.event(event, value)
+                if event in ("start_map", "start_array"):
+                    depth += 1
+                elif event in ("end_map", "end_array"):
+                    depth -= 1
+                if depth == 0:
+                    node = builder.value
+                    builder = None
+                    yield node
+                    del node
+        if not found or in_nodes:
+            raise ValueError("缺少或不完整的 nodes 数组")
+
+
 def read_json(path):
     with open(path, "r", encoding="utf-8-sig") as handle:
         return json.load(handle)
+
+
+def read_scene_stream(path):
+    return {"nodes": iter_json_nodes(path)}
+
+
+def import_scene_file(path):
+    # Validate the complete file before changing the scene. Second pass stays bounded.
+    for node in iter_json_nodes(path):
+        del node
+    stream = iter_json_nodes(path)
+    try:
+        return import_scene_dict({"nodes": stream})
+    finally:
+        stream.close()
 
 
 def bridge_paths():
@@ -1026,6 +1449,8 @@ def run_bridge(command, input_path=None, output_path=None):
     )
     if completed.returncode != 0:
         raise RuntimeError(completed.stderr or completed.stdout or "Bridge command failed")
+    if completed.stderr:
+        print(completed.stderr.rstrip())
     return completed.stdout
 
 
@@ -1150,7 +1575,7 @@ def pe_listener_poll():
         mark_pending_files_seen()
         return 1.0
 
-    if IMPORT_DIALOG_ACTIVE:
+    if IMPORT_DIALOG_ACTIVE or EXPORT_JOB is not None:
         return 1.0
 
     if LISTENER_DIR and os.path.isdir(LISTENER_DIR):
@@ -1222,6 +1647,14 @@ class PEBlenderBridgePreferences(bpy.types.AddonPreferences):
         description="0表示使用Blender场景帧率",
     )
 
+    vertex_cache_convert_axis: BoolProperty(name="Blender轴转PE轴", default=True)
+    vertex_cache_space: EnumProperty(
+        name="缓存空间", items=(("LOCAL", "局部空间", "推荐：模型继续跟随PE父节点"),
+                                  ("WORLD", "世界空间", "烘焙对象及父级整体变换")), default="LOCAL")
+    vertex_cache_bind_frame: EnumProperty(
+        name="绑定参考帧", items=(("FIRST", "导出第一帧", "使用导出第一帧绑定"),
+                                    ("CURRENT", "当前帧", "使用当前时间轴帧绑定")), default="FIRST")
+
     def draw(self, context):
         layout = self.layout
         layout.prop(self, "bridge_exe")
@@ -1230,22 +1663,18 @@ class PEBlenderBridgePreferences(bpy.types.AddonPreferences):
         layout.prop(self, "vertex_cache_dir")
         layout.prop(self, "vertex_cache_use_preview_range")
         layout.prop(self, "vertex_cache_fps")
+        layout.prop(self, "vertex_cache_convert_axis")
+        layout.prop(self, "vertex_cache_space")
+        layout.prop(self, "vertex_cache_bind_frame")
         resolved = resolve_dh_dll()
         layout.label(text="当前 DH.dll：" + (resolved if resolved else "未找到"))
 
 
-class PE_OT_export_json(bpy.types.Operator, ExportHelper):
+class PE_OT_export_json(ExportTaskMixin, bpy.types.Operator, ExportHelper):
     bl_idname = "pe_bridge.export_json"
     bl_label = "导出 PE JSON"
     filename_ext = ".json"
-
     selected_only: BoolProperty(name="仅选中对象", default=True)
-
-    def execute(self, context):
-        data = export_scene_dict(self.selected_only)
-        write_json(self.filepath, data)
-        self.report({"INFO"}, "已导出 %d 个节点" % len(data["nodes"]))
-        return {"FINISHED"}
 
 
 class PE_OT_import_json(bpy.types.Operator, ImportHelper):
@@ -1254,58 +1683,15 @@ class PE_OT_import_json(bpy.types.Operator, ImportHelper):
     filename_ext = ".json"
 
     def execute(self, context):
-        data = read_json(self.filepath)
-        created = import_scene_dict(data)
+        created = import_scene_file(self.filepath)
         self.report({"INFO"}, "已导入 %d 个对象" % len(created))
         return {"FINISHED"}
 
 
-class PE_OT_export_to_pe(bpy.types.Operator):
+class PE_OT_export_to_pe(ExportTaskMixin, bpy.types.Operator):
     bl_idname = "pe_bridge.export_to_pe"
     bl_label = "导出到 PE"
-
     selected_only: BoolProperty(name="仅选中对象", default=True)
-
-    def execute(self, context):
-        data = export_scene_dict(self.selected_only)
-        if not data["nodes"]:
-            self.report({"WARNING"}, "没有可导出的网格对象")
-            return {"CANCELLED"}
-
-        export_data_to_pe(data)
-
-        self.report({"INFO"}, "已发送 %d 个节点到 PE" % len(data["nodes"]))
-        return {"FINISHED"}
-
-
-class PE_OT_export_animation_to_pe(bpy.types.Operator):
-    bl_idname = "pe_bridge.export_animation_to_pe"
-    bl_label = "导出选中动画到 PE"
-
-    def execute(self, context):
-        obj = context.object
-        if obj is None or obj.type != "MESH":
-            self.report({"WARNING"}, "请选择一个带动画的网格对象")
-            return {"CANCELLED"}
-
-        data = export_scene_dict(True)
-        if not data["nodes"]:
-            self.report({"WARNING"}, "没有可导出的实体模型")
-            return {"CANCELLED"}
-
-        cache_path = vertex_cache_dir() / "pe_vertex_cache_demo.pvcache"
-        try:
-            export_data_to_pe(data)
-            path, frame_count, point_count, face_count = export_vertex_cache_file(obj, cache_path)
-        except Exception as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
-
-        self.report(
-            {"INFO"},
-            "已导出实体到PE，并写入点缓存 %s 帧=%d 点=%d 面=%d" % (path, frame_count, point_count, face_count),
-        )
-        return {"FINISHED"}
 
 
 class PE_OT_import_from_pe(bpy.types.Operator):
@@ -1320,12 +1706,11 @@ class PE_OT_import_from_pe(bpy.types.Operator):
             with tempfile.TemporaryDirectory(prefix="pe_blender_") as temp_dir:
                 json_path = str(Path(temp_dir) / "scene.json")
                 run_bridge("import", output_path=json_path)
-                data = read_json(json_path)
+                created = import_scene_file(json_path)
         finally:
             suppress_listener_dialogs(3.0)
             start_listener_process()
 
-        created = import_scene_dict(data)
         self.report({"INFO"}, "已从 PE 导入 %d 个对象" % len(created))
         return {"FINISHED"}
 
@@ -1381,8 +1766,13 @@ class PE_OT_confirm_import_pending(bpy.types.Operator):
 
     def execute(self, context):
         global IMPORT_DIALOG_ACTIVE
-        data = read_json(self.filepath)
-        created = import_scene_dict(data)
+        try:
+            created = import_scene_file(self.filepath)
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        finally:
+            IMPORT_DIALOG_ACTIVE = False
         try:
             os.remove(self.filepath)
         except OSError:
@@ -1429,32 +1819,47 @@ class PE_PT_bridge_panel(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
+        if EXPORT_JOB:
+            box = layout.box()
+            box.label(text=EXPORT_JOB.stage + "模型", icon='EXPORT')
+            box.progress(factor=EXPORT_JOB.fraction, type='BAR', text="%.0f%%" % (EXPORT_JOB.fraction*100))
+            box.label(text=EXPORT_JOB.label)
+            row = box.row()
+            row.enabled = EXPORT_JOB.cancellable
+            row.operator('pe_bridge.cancel_export', icon='CANCEL')
+        layout.operator('pe_bridge.export_report', icon='TEXT')
         col = layout.column(align=True)
+        col.enabled = EXPORT_JOB is None
         op = col.operator("pe_bridge.export_to_pe", text="导出选中到 PE")
         op.selected_only = True
         op = col.operator("pe_bridge.export_to_pe", text="导出场景到 PE")
         op.selected_only = False
-        col.operator("pe_bridge.export_animation_to_pe", text="导出选中动画到 PE")
         pending_count = len(pending_import_files())
         import_text = "导入待处理模型" if pending_count else "从 PE 导入模型"
         col.operator("pe_bridge.import_from_pe", text=import_text)
 
+        cache_box = layout.box()
+        cache_box.enabled = EXPORT_JOB is None
+        pevc.draw_controls(cache_box, context)
         layout.separator()
         row = layout.row(align=True)
         status = "运行中" if listener_is_running() else "启动中/未连接"
         row.label(text="监听状态：" + status)
         if pending_count:
             layout.label(text="待导入模型：%d 个" % pending_count)
-        layout.operator("pe_bridge.start_listener", text="重启监听")
-        layout.operator("pe_bridge.clean_texture_cache", text="清理贴图缓存")
+        controls = layout.column()
+        controls.enabled = EXPORT_JOB is None
+        controls.operator("pe_bridge.start_listener", text="重启监听")
+        controls.operator("pe_bridge.clean_texture_cache", text="清理贴图缓存")
 
 
 classes = (
     PEBlenderBridgePreferences,
+    PE_OT_cancel_export,
+    PE_OT_export_report,
     PE_OT_export_json,
     PE_OT_import_json,
     PE_OT_export_to_pe,
-    PE_OT_export_animation_to_pe,
     PE_OT_import_from_pe,
     PE_OT_start_listener,
     PE_OT_stop_listener,
@@ -1468,16 +1873,20 @@ classes = (
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    pevc.register()
     if not bpy.app.timers.is_registered(ensure_listener_timer):
         bpy.app.timers.register(ensure_listener_timer, first_interval=1.0)
 
 
 def unregister():
+    if EXPORT_JOB is not None:
+        raise RuntimeError('请先等待当前导出结束，或取消后再禁用插件')
     if bpy.app.timers.is_registered(ensure_listener_timer):
         bpy.app.timers.unregister(ensure_listener_timer)
     if bpy.app.timers.is_registered(pe_listener_poll):
         bpy.app.timers.unregister(pe_listener_poll)
     stop_listener_process()
+    pevc.unregister()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 

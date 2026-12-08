@@ -1,0 +1,240 @@
+# PEVC 2.4 全部调用函数
+
+适用文件：用户指定的 `pe_vertex_cache_exporter/payload/PETrimeshProbe.plu`。
+
+SHA-256：`9278fce53f82401e053189496a0feb6e60b9b949505c931b8236dd7e38c15ed4`。
+
+本文列出对应源码通过 `AddCmd` 注册的全部 23 个正式函数，并核对插件二进制中的函数名。旧版未注册的内部函数不属于当前可调用接口。
+
+## 先看这里
+
+- 在 PE 行为图的“过程”节点中，每个节点只填写一条单行 `pluginCall`；不要复制代码框的围栏标记。
+- 插件名称固定为 `PETrimeshProbe`，不要替换。
+- `设备启动`：在 `PEVC / Animation profiles` 窗口保存的动画配置名称，不是文件名或模型名。可替换为你自己的名称，例如 `开门`。
+- `/scene/modules/main/model/人物01`：替换为 PE 场景树中实际模型节点的完整路径。
+- `/scene/modules/main/model/1`：示例公共父节点，替换为实际父节点。
+- `Data\\动画A\\pevc_batch.pevcbatch`：示例项目相对清单路径。脚本字符串中的反斜杠写成 `\\`。
+- `.pevc` 是单模型缓存；`.pevcbatch` 是批量清单，一个模型也可使用批量清单。
+- PE 中需要先存在对应静态模型。推荐使用局部空间缓存，静态模型与绑定参考帧姿态对应。
+
+## 一、按动画配置名称调用（推荐，共 7 个）
+
+### 1. PEVC_ShowProfiles：打开动画配置窗口
+
+先打开并保存 PE 项目。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_ShowProfiles", 0);
+```
+
+### 2. PEVC_SaveProfile：创建或覆盖配置
+
+参数格式：`动画名称|公共父节点路径|批量清单路径`。同名覆盖；只保存配置，不绑定、不播放。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_SaveProfile", "设备启动|/scene/modules/main/model/1|Data\\动画A\\pevc_batch.pevcbatch");
+```
+
+搜索整个场景时，父节点使用 `/scene`：
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_SaveProfile", "设备启动|/scene|Data\\动画A\\pevc_batch.pevcbatch");
+```
+
+名称大小写不敏感，不要包含 `[]|=`、制表符、换行或首尾空格。也可以在配置窗口中设置并保存，无需使用此函数。
+
+### 3. PEVC_BindProfile：按名称绑定，保持暂停
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_BindProfile", "设备启动");
+```
+
+### 4. PEVC_PlayProfile：按名称播放或继续播放
+
+未绑定时自动绑定；目标场景尚未就绪时延迟重试。已有匹配绑定时继续播放。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_PlayProfile", "设备启动");
+```
+
+### 5. PEVC_PauseProfile：暂停在当前帧
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_PauseProfile", "设备启动");
+```
+
+### 6. PEVC_StopProfile：停止并回起始帧
+
+保留绑定；如果正在等待绑定，则取消该配置的待绑定任务。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_StopProfile", "设备启动");
+```
+
+### 7. PEVC_UnloadProfile：卸载并恢复原模型
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_UnloadProfile", "设备启动");
+```
+
+配置保存在项目的 `PEVertexCache/named_animations.ini`。当前一次使用一个批量动画配置，切换名称会切换批量绑定。控制不存在或不匹配的名称不会控制其他名称的动画。
+
+## 二、直接操作批量清单（共 7 个）
+
+这些接口不要求先建立命名配置。绑定接口只绑定并暂停，绑定完成后调用 `PEVC_PlayBatch` 播放。自动运行推荐使用上一节的 `PEVC_PlayProfile`，它会处理等待绑定后播放。
+
+### 8. PEVC_SelectAndBindBatch：弹窗选择清单并绑定
+
+从 `/scene` 查找模型，适合编辑界面手动操作。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_SelectAndBindBatch", 0);
+```
+
+### 9. PEVC_BindBatchProject：按指定清单绑定
+
+默认从 `/scene` 查找模型，支持项目相对路径和绝对路径。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_BindBatchProject", "Data\\动画A\\pevc_batch.pevcbatch");
+```
+
+可在同一个参数中指定父节点：
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_BindBatchProject", "/scene/modules/main/model/1|Data\\动画A\\pevc_batch.pevcbatch");
+```
+
+绝对路径示例：
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_BindBatchProject", "D:\\PEData\\动画A\\pevc_batch.pevcbatch");
+```
+
+### 10. PEVC_BindBatchAtRootPair：限定父节点绑定
+
+参数格式：`公共父节点路径|批量清单路径`。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_BindBatchAtRootPair", "/scene/modules/main/model/1|Data\\动画A\\pevc_batch.pevcbatch");
+```
+
+### 11. PEVC_PlayBatch：播放或继续当前批量动画
+
+需要先完成绑定；该调用本身不会等待尚未完成的绑定。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_PlayBatch", 0);
+```
+
+### 12. PEVC_PauseBatch：暂停当前批量动画
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_PauseBatch", 0);
+```
+
+### 13. PEVC_StopBatchPlayback：停止并回起始帧
+
+保持绑定。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_StopBatchPlayback", 0);
+```
+
+### 14. PEVC_UnloadBatch：卸载当前批量动画
+
+解除绑定并恢复原模型，取消待绑定任务。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_UnloadBatch", 0);
+```
+
+## 三、单模型绑定与控制（共 9 个）
+
+### 15. PEVC_BindNodePair：绑定单模型，保持暂停
+
+参数格式：`模型节点完整路径|PEVC文件路径`。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_BindNodePair", "/scene/modules/main/model/人物01|Data\\人物01.pevc");
+```
+
+### 16. PEVC_BindNodeAndPlayPair：绑定单模型并播放
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_BindNodeAndPlayPair", "/scene/modules/main/model/人物01|Data\\人物01.pevc");
+```
+
+### 17. PEVC_PlayNode：播放或继续已绑定模型
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_PlayNode", "/scene/modules/main/model/人物01");
+```
+
+### 18. PEVC_PauseNode：暂停单模型
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_PauseNode", "/scene/modules/main/model/人物01");
+```
+
+### 19. PEVC_StopNode：停止并回起始帧
+
+保持绑定。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_StopNode", "/scene/modules/main/model/人物01");
+```
+
+### 20. PEVC_UnloadNode：卸载单模型动画
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_UnloadNode", "/scene/modules/main/model/人物01");
+```
+
+### 21. PEVC_SetNodeFramePair：设置缓存帧位置
+
+参数格式：`模型节点路径|帧位置`。缓存第一帧是 `0`，支持小数帧。要停在指定帧，先使用另一个过程节点暂停，再设置帧。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_SetNodeFramePair", "/scene/modules/main/model/人物01|20.5");
+```
+
+### 22. PEVC_SetNodeSpeedPair：设置播放速度
+
+参数格式：`模型节点路径|速度倍率`。`1` 为正常速度，`0.5` 为半速，`2` 为两倍速度。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_SetNodeSpeedPair", "/scene/modules/main/model/人物01|1.5");
+```
+
+### 23. PEVC_SetNodeLoopPair：设置是否循环
+
+参数格式：`模型节点路径|循环开关`。`1` 开启，`0` 关闭；需要先绑定模型。
+
+开启循环：
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_SetNodeLoopPair", "/scene/modules/main/model/人物01|1");
+```
+
+关闭循环：
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_SetNodeLoopPair", "/scene/modules/main/model/人物01|0");
+```
+
+## 四、常见问题
+
+- **不知道“设备启动”填什么**：先打开配置窗口，输入你想用的名称，选择父节点和批量清单并保存。调用时填这个名称。
+- **打开项目后没播放**：当前版本不自动绑定或播放，需要调用播放接口。
+- **刚绑定马上播放没反应**：绑定可能正在等待场景模型。使用按名称的 `PEVC_PlayProfile` 自动处理绑定后播放。
+- **有返回值就代表成功了吗**：非零有时只表示已接收延迟绑定请求，并不保证最终绑定成功。延迟绑定最多尝试 20 次。
+- **只导出了一个 `.pevc`**：使用单模型接口；或者重新使用批量导出生成清单，再使用命名配置。
+- **移动项目**：带上项目内配置、`.pevcbatch` 和对应 `.pevc` 文件，保持清单内相对位置。
+- **查看失败原因**：日志位于 `C:\ProgramData\PostEngineer\PETrimeshProbe.log`。
+
+## 五、安装此版本
+
+互导插件的“安装动画插件到 PE”使用随附的指定 PEVC 2.4 文件。选择包含 `PostEngineer.exe` 的 PE 根目录或其 `Plugins` 文件夹。
+
+安装不再依据进程名阻止操作，而是检查实际文件：同版直接提示已安装；需要更新时，先写入同目录临时文件并校验，备份旧版后替换。文件被占用或权限不足时提示失败并保留旧文件。安装后重新启动 PE 加载新版本。

@@ -1,0 +1,605 @@
+import hashlib
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+from types import SimpleNamespace
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper
+
+
+ADDON_ID = __name__
+DEFAULT_PE_DATA_DIR = r"D:\ruanjian\平台\PE-win-x64-202608051630-develop\Data"
+
+
+def safe_name(name):
+    text = []
+    for ch in name or "mesh":
+        if ch.isalnum() or ch in ("-", "_"):
+            text.append(ch)
+        else:
+            text.append("_")
+    result = "".join(text).strip("_")
+    return result or "mesh"
+
+
+def default_output_dir():
+    if os.path.isdir(DEFAULT_PE_DATA_DIR):
+        return DEFAULT_PE_DATA_DIR
+    return os.path.join(tempfile.gettempdir(), "pe_vertex_cache")
+
+
+def addon_prefs():
+    addon = bpy.context.preferences.addons.get(ADDON_ID)
+    if not addon:
+        return None
+    prefs = addon.preferences
+    return SimpleNamespace(
+        output_dir=prefs.vertex_cache_dir,
+        use_preview_range=prefs.vertex_cache_use_preview_range,
+        fps_override=prefs.vertex_cache_fps,
+        convert_axis=prefs.vertex_cache_convert_axis,
+        cache_space=prefs.vertex_cache_space,
+        bind_frame_mode=prefs.vertex_cache_bind_frame,
+    )
+
+
+def pref_output_dir():
+    prefs = addon_prefs()
+    value = getattr(prefs, "output_dir", "") if prefs else ""
+    if value and value.strip():
+        return bpy.path.abspath(value.strip())
+    return default_output_dir()
+
+
+def frame_range_from_scene(scene, use_preview):
+    if use_preview and scene.use_preview_range:
+        return int(scene.frame_preview_start), int(scene.frame_preview_end)
+    return int(scene.frame_start), int(scene.frame_end)
+
+
+def convert_point(co, convert_axis):
+    if not convert_axis:
+        return (co.x, co.y, co.z)
+    return (co.x, co.z, -co.y)
+
+
+def fmt_float(value):
+    if abs(value) <= 1e-8:
+        return "0"
+    return ("%.6f" % value).rstrip("0").rstrip(".")
+
+
+def encode_token(value):
+    return str(value or "").replace("%", "%25").replace(" ", "%20")
+
+
+def material_base_color(material):
+    if material is None:
+        return (0.8, 0.8, 0.8, 1.0)
+    color = getattr(material, "diffuse_color", None)
+    if color:
+        return tuple(float(v) for v in color[:4])
+    return (0.8, 0.8, 0.8, 1.0)
+
+
+def find_image_texture(material):
+    if material is None or not material.use_nodes or not material.node_tree:
+        return ""
+    for node in material.node_tree.nodes:
+        if node.bl_idname == "ShaderNodeTexImage" and node.image:
+            path = bpy.path.abspath(node.image.filepath or "")
+            if path:
+                return path
+    return ""
+
+
+def copy_texture_to_sidecar(texture_path, cache_path):
+    if not texture_path or not os.path.isfile(texture_path):
+        return ""
+    texture_dir = cache_path.with_suffix("").as_posix() + "_textures"
+    texture_dir = Path(texture_dir)
+    texture_dir.mkdir(parents=True, exist_ok=True)
+    dst = texture_dir / Path(texture_path).name
+    try:
+        if Path(texture_path).resolve() != dst.resolve():
+            shutil.copy2(texture_path, dst)
+    except Exception:
+        return texture_path
+    return str(dst)
+
+
+def collect_materials(obj, cache_path):
+    materials = []
+    for slot in obj.material_slots:
+        mat = slot.material
+        name = safe_name(mat.name if mat else "Material")
+        color = material_base_color(mat)
+        texture = copy_texture_to_sidecar(find_image_texture(mat), cache_path)
+        materials.append({
+            "name": name,
+            "color": color,
+            "texture": texture,
+        })
+    if not materials:
+        materials.append({
+            "name": "Default",
+            "color": (0.8, 0.8, 0.8, 1.0),
+            "texture": "",
+        })
+    return materials
+
+
+def selected_mesh_objects(context):
+    selected = [obj for obj in context.selected_objects if obj and obj.type == "MESH"]
+    if selected:
+        return selected
+    obj = context.object
+    if obj and obj.type == "MESH":
+        return [obj]
+    return []
+
+
+def evaluated_mesh_for_object(obj, depsgraph):
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+    return evaluated, mesh
+
+
+def collect_frame_mesh(obj, depsgraph, convert_axis, cache_space="LOCAL"):
+    evaluated, mesh = evaluated_mesh_for_object(obj, depsgraph)
+    try:
+        mesh.calc_loop_triangles()
+        use_world_space = cache_space == "WORLD"
+        matrix = evaluated.matrix_world
+        uv_layer = mesh.uv_layers.active.data if mesh.uv_layers.active else None
+
+        points = []
+        uvs = []
+        faces = []
+        face_materials = []
+        loop_vertex_map = {}
+
+        for tri in mesh.loop_triangles:
+            tri_indices = []
+            for loop_index in tri.loops:
+                vertex_index = mesh.loops[loop_index].vertex_index
+                uv = uv_layer[loop_index].uv if uv_layer else None
+                uv_key = (
+                    round(float(uv.x), 6),
+                    round(float(uv.y), 6),
+                ) if uv else (0.0, 0.0)
+                key = (int(vertex_index), uv_key)
+                new_index = loop_vertex_map.get(key)
+                if new_index is None:
+                    vertex = mesh.vertices[vertex_index]
+                    co = matrix @ vertex.co if use_world_space else vertex.co
+                    points.extend(convert_point(co, convert_axis))
+                    uvs.extend((uv_key[0], 1.0 - uv_key[1]))
+                    new_index = len(points) // 3 - 1
+                    loop_vertex_map[key] = new_index
+                tri_indices.append(new_index)
+
+            faces.extend(tri_indices)
+            poly_index = tri.polygon_index
+            mat_index = int(mesh.polygons[poly_index].material_index) if poly_index < len(mesh.polygons) else 0
+            face_materials.append(max(0, mat_index))
+
+        return points, faces, uvs, face_materials
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def collect_scene_frame_mesh(objects, depsgraph, convert_axis, material_offsets, cache_space="LOCAL"):
+    points = []
+    faces = []
+    uvs = []
+    face_materials = []
+    point_offset = 0
+
+    for obj in objects:
+        obj_points, obj_faces, obj_uvs, obj_face_materials = collect_frame_mesh(
+            obj, depsgraph, convert_axis, cache_space
+        )
+        points.extend(obj_points)
+        uvs.extend(obj_uvs)
+        faces.extend(index + point_offset for index in obj_faces)
+
+        material_offset = material_offsets.get(obj.name, 0)
+        face_materials.extend(material_offset + material_index for material_index in obj_face_materials)
+
+        point_offset += len(obj_points) // 3
+
+    return points, faces, uvs, face_materials
+
+
+def collect_scene_materials(objects, cache_path):
+    materials = []
+    material_offsets = {}
+    for obj in objects:
+        material_offsets[obj.name] = len(materials)
+        obj_materials = collect_materials(obj, cache_path)
+        for mat in obj_materials:
+            item = dict(mat)
+            item["name"] = "%s_%s" % (safe_name(obj.name), item["name"])
+            materials.append(item)
+    if not materials:
+        materials.append({
+            "name": "Default",
+            "color": (0.8, 0.8, 0.8, 1.0),
+            "texture": "",
+        })
+    return materials, material_offsets
+
+
+def topology_hash(faces):
+    payload = ",".join(str(index) for index in faces).encode("ascii")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def export_vertex_cache(
+    filepath,
+    obj,
+    frame_start,
+    frame_end,
+    fps,
+    convert_axis,
+    cache_space="LOCAL",
+    bind_frame=None,
+):
+    if obj is None or obj.type != "MESH":
+        raise RuntimeError("请选择一个或多个网格对象")
+    if frame_end < frame_start:
+        raise RuntimeError("结束帧不能小于开始帧")
+    if cache_space not in {"LOCAL", "WORLD"}:
+        raise RuntimeError("不支持的缓存空间：%s" % cache_space)
+    bind_frame = frame_start if bind_frame is None else int(bind_frame)
+    if bind_frame < frame_start or bind_frame > frame_end:
+        raise RuntimeError("绑定参考帧必须位于导出帧范围内")
+
+    out_path = Path(bpy.path.abspath(filepath))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    materials = collect_materials(obj, out_path)
+
+    scene = bpy.context.scene
+    original_frame = scene.frame_current
+    frames = []
+    base_faces = None
+    base_uvs = None
+    base_face_materials = None
+    base_point_count = None
+
+    try:
+        for frame in range(frame_start, frame_end + 1):
+            scene.frame_set(frame)
+            bpy.context.view_layer.update()
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            points, faces, uvs, face_materials = collect_frame_mesh(
+                obj, depsgraph, convert_axis, cache_space
+            )
+            point_count = len(points) // 3
+            if base_point_count is None:
+                base_point_count = point_count
+                base_faces = faces
+                base_uvs = uvs
+                base_face_materials = face_materials
+            elif point_count != base_point_count:
+                raise RuntimeError("动画拓扑变化：第 %d 帧顶点数不同" % frame)
+            elif faces != base_faces:
+                raise RuntimeError("动画拓扑变化：第 %d 帧三角面索引不同" % frame)
+            elif face_materials != base_face_materials:
+                raise RuntimeError("动画拓扑变化：第 %d 帧材质分配不同" % frame)
+            frames.append(points)
+    finally:
+        scene.frame_set(original_frame)
+        bpy.context.view_layer.update()
+
+    if not frames or base_point_count is None or not base_faces:
+        raise RuntimeError("没有采样到可导出的网格数据")
+
+    face_count = len(base_faces) // 3
+    with out_path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write("PEVCACHE 3\n")
+        f.write("pcount %d\n" % base_point_count)
+        f.write("faceCount %d\n" % face_count)
+        f.write("fps %d\n" % max(1, int(fps)))
+        f.write("space %s\n" % cache_space.lower())
+        f.write("bindFrame %d\n" % (bind_frame - frame_start))
+        f.write("sourceStart %d\n" % frame_start)
+        f.write("topologyHash %s\n" % topology_hash(base_faces))
+        f.write("faces\n")
+        f.write(" ".join(str(i) for i in base_faces))
+        f.write("\n")
+        f.write("uvs\n")
+        f.write(" ".join(fmt_float(v) for v in (base_uvs or [])))
+        f.write("\n")
+        f.write("faceMaterials\n")
+        f.write(" ".join(str(min(i, len(materials) - 1)) for i in (base_face_materials or [])))
+        f.write("\n")
+        f.write("materials %d\n" % len(materials))
+        for index, mat in enumerate(materials):
+            r, g, b, a = mat["color"]
+            f.write(
+                "material %d name=%s color=%s,%s,%s,%s texture=%s\n" %
+                (index, encode_token(mat["name"]), fmt_float(r), fmt_float(g), fmt_float(b), fmt_float(a), encode_token(mat["texture"]))
+            )
+        f.write("frames %d\n" % len(frames))
+        for index, points in enumerate(frames):
+            f.write("frame %d\n" % index)
+            f.write(" ".join(fmt_float(value) for value in points))
+            f.write("\n")
+    return str(out_path), len(frames), base_point_count, face_count
+
+
+def unique_cache_path(output_dir, object_name, used_paths=None):
+    """Return a collision-free .pevc path for one Blender object."""
+    used_paths = used_paths if used_paths is not None else set()
+    base = safe_name(object_name)
+    candidate = Path(output_dir) / (base + ".pevc")
+    index = 2
+    while str(candidate).lower() in used_paths:
+        candidate = Path(output_dir) / ("%s_%d.pevc" % (base, index))
+        index += 1
+    used_paths.add(str(candidate).lower())
+    return candidate
+
+
+def export_vertex_cache_batch(
+    output_dir,
+    objects,
+    frame_start,
+    frame_end,
+    fps,
+    convert_axis,
+    cache_space="LOCAL",
+    bind_frame=None,
+):
+    if not objects:
+        raise RuntimeError("请先选择一个或多个网格模型")
+
+    output_dir = Path(bpy.path.abspath(str(output_dir)))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    used_paths = set()
+    results = []
+    manifest_items = []
+    for obj in objects:
+        path = unique_cache_path(output_dir, obj.name, used_paths)
+        result = export_vertex_cache(
+            str(path),
+            obj,
+            frame_start,
+            frame_end,
+            fps,
+            convert_axis,
+            cache_space,
+            bind_frame,
+        )
+        results.append(result)
+        manifest_items.append((obj.name, result[0]))
+
+    manifest_path = output_dir / "pevc_batch.pevcbatch"
+    with manifest_path.open("w", encoding="utf-8", newline="\n") as manifest:
+        manifest.write("PEVCBATCH 1\n")
+        manifest.write("fps %d\n" % max(1, int(fps)))
+        manifest.write("count %d\n" % len(manifest_items))
+        for object_name, cache_path in manifest_items:
+            clean_name = str(object_name).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+            relative_path = os.path.relpath(str(cache_path), str(manifest_path.parent))
+            clean_path = relative_path.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+            manifest.write("item\t%s\t%s\n" % (clean_name, clean_path))
+    return results, str(manifest_path)
+
+
+class PEBRIDGEVC_OT_export_batch(bpy.types.Operator):
+    bl_idname = "pe_bridge_vcache.export_batch"
+    bl_label = "批量导出 PEVC"
+    bl_options = {"REGISTER"}
+    directory: StringProperty(name="PEVC 输出文件夹", subtype="DIR_PATH")
+
+    def invoke(self, context, event):
+        if not selected_mesh_objects(context):
+            self.report({"ERROR"}, "请先选择一个或多个网格模型")
+            return {"CANCELLED"}
+        if not self.directory:
+            self.directory = os.path.join(pref_output_dir(), "")
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        prefs = addon_prefs()
+        objects = selected_mesh_objects(context)
+        start, end = frame_range_from_scene(context.scene, bool(prefs and prefs.use_preview_range))
+        fps = int(prefs.fps_override) if prefs and prefs.fps_override > 0 else int(context.scene.render.fps)
+        cache_space = prefs.cache_space if prefs else "LOCAL"
+        bind_frame = context.scene.frame_current if prefs and prefs.bind_frame_mode == "CURRENT" else start
+        if not self.directory.strip():
+            self.report({"ERROR"}, "请选择 PEVC 输出文件夹")
+            return {"CANCELLED"}
+        out_dir = Path(bpy.path.abspath(self.directory))
+        try:
+            results, manifest_path = export_vertex_cache_batch(
+                out_dir,
+                objects,
+                start,
+                end,
+                fps,
+                bool(prefs.convert_axis) if prefs else True,
+                cache_space,
+                bind_frame,
+            )
+            self.report({"INFO"}, "已导出 %d 个 PEVC；批量清单：%s" % (len(results), manifest_path))
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class PEBRIDGEVC_OT_export_as(bpy.types.Operator, ExportHelper):
+    bl_idname = "pe_bridge_vcache.export_as"
+    bl_label = "导出 PEVC 文件"
+    bl_options = {"REGISTER"}
+
+    filename_ext = ".pevc"
+    filter_glob: StringProperty(default="*.pevc", options={"HIDDEN"})
+
+    def invoke(self, context, event):
+        objects = selected_mesh_objects(context)
+        if len(objects) != 1:
+            self.report({"ERROR"}, "单文件导出只支持一个模型；多模型请使用批量导出")
+            return {"CANCELLED"}
+        if not self.filepath:
+            name = safe_name(objects[0].name)
+            self.filepath = os.path.join(pref_output_dir(), "%s.pevc" % name)
+        return super().invoke(context, event)
+
+    def execute(self, context):
+        prefs = addon_prefs()
+        objects = selected_mesh_objects(context)
+        start, end = frame_range_from_scene(context.scene, bool(prefs and prefs.use_preview_range))
+        fps = int(prefs.fps_override) if prefs and prefs.fps_override > 0 else int(context.scene.render.fps)
+        cache_space = prefs.cache_space if prefs else "LOCAL"
+        bind_frame = context.scene.frame_current if prefs and prefs.bind_frame_mode == "CURRENT" else start
+        try:
+            if len(objects) != 1:
+                raise RuntimeError("单文件导出只支持一个模型；多模型请使用批量导出")
+            path, frame_count, point_count, face_count = export_vertex_cache(
+                self.filepath,
+                objects[0],
+                start,
+                end,
+                fps,
+                bool(prefs.convert_axis) if prefs else True,
+                cache_space,
+                bind_frame,
+            )
+            self.report({"INFO"}, "已导出 %s 帧=%d 点=%d 面=%d" % (path, frame_count, point_count, face_count))
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+PE_PLUGIN_SHA256 = "9278fce53f82401e053189496a0feb6e60b9b949505c931b8236dd7e38c15ed4"
+
+
+def install_pe_plugin(source, destination):
+    """Stage and verify before replacement; a locked target remains untouched."""
+    source = Path(source)
+    destination = Path(destination)
+    expected = hashlib.sha256(source.read_bytes()).hexdigest()
+    if expected != PE_PLUGIN_SHA256:
+        raise RuntimeError("安装源与指定的 PEVC 2.4 版本不一致，请恢复随插件附带的文件")
+    if destination.is_file() and hashlib.sha256(destination.read_bytes()).hexdigest() == expected:
+        return False
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=".pevc_install_", suffix=".tmp", dir=str(destination.parent))
+    os.close(handle)
+    staged = Path(temporary)
+    try:
+        shutil.copy2(source, staged)
+        if hashlib.sha256(staged.read_bytes()).hexdigest() != expected:
+            raise RuntimeError("安装临时文件校验失败，原插件未替换")
+        if destination.is_file():
+            stamp = __import__("datetime").datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            shutil.copy2(destination, destination.with_name(destination.name + ".backup_" + stamp))
+        os.replace(staged, destination)
+        return True
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in (32, 33):
+            raise RuntimeError("PE 插件文件被占用，原插件未替换。请关闭正在使用该目录的 PE 后重试") from exc
+        if isinstance(exc, PermissionError):
+            raise RuntimeError("无法替换 PE 插件，原插件未替换。请检查目录写入权限或关闭占用该文件的 PE 后重试") from exc
+        raise
+    finally:
+        if staged.exists():
+            staged.unlink()
+
+
+class PEBRIDGEVC_OT_install_plugin(bpy.types.Operator):
+    bl_idname = "pe_bridge_vcache.install_plugin"
+    bl_label = "安装动画插件到 PE"
+    bl_options = {"REGISTER"}
+    directory: StringProperty(
+        name="PE 安装目录",
+        subtype="DIR_PATH",
+        default="",
+    )
+
+    def invoke(self, context, event):
+        self.directory = ""
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        source = Path(__file__).resolve().parent / "payload" / "PETrimeshProbe.plu"
+        try:
+            if not source.is_file():
+                raise RuntimeError("未找到已编译的 PETrimeshProbe.plu：" + str(source))
+            if not self.directory.strip():
+                raise RuntimeError("请选择 PE 安装目录")
+            install_dir = Path(bpy.path.abspath(self.directory)).resolve()
+            if not install_dir.is_dir():
+                raise RuntimeError("请选择有效的 PE 安装目录")
+            if install_dir.name.lower() == "plugins":
+                plugins_dir = install_dir
+            else:
+                plugins_dir = install_dir / "Plugins"
+            if not (plugins_dir.parent / "PostEngineer.exe").is_file():
+                raise RuntimeError("请选择包含 PostEngineer.exe 的 PE 根目录，或其 Plugins 文件夹")
+            destination = plugins_dir / "PETrimeshProbe.plu"
+            changed = install_pe_plugin(source, destination)
+            message = "PE 动画插件已安装，重启 PE 后生效" if changed else "该目录已安装指定的 PEVC 2.4，无需替换"
+            self.report({"INFO"}, message)
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def draw_controls(layout, context):
+    layout.label(text="PEVC 动画缓存")
+    objects = selected_mesh_objects(context)
+    prefs = addon_prefs()
+    start, end = frame_range_from_scene(context.scene, bool(prefs and prefs.use_preview_range))
+    layout.label(text="选中网格：%d  帧范围：%d - %d" % (len(objects), start, end))
+    if prefs:
+        actual_prefs = context.preferences.addons[ADDON_ID].preferences
+        layout.prop(actual_prefs, "vertex_cache_space")
+        layout.prop(actual_prefs, "vertex_cache_bind_frame")
+    row = layout.row()
+    row.enabled = len(objects) == 1
+    row.operator("pe_bridge_vcache.export_as", text="导出 PEVC 文件…", icon="EXPORT")
+    row = layout.row()
+    row.enabled = bool(objects)
+    row.operator("pe_bridge_vcache.export_batch", text="批量导出 PEVC（选择文件夹）…", icon="FILE_FOLDER")
+    layout.operator("pe_bridge_vcache.install_plugin", text="安装动画插件到 PE…", icon="PLUGIN")
+
+
+classes = (
+    PEBRIDGEVC_OT_export_batch,
+    PEBRIDGEVC_OT_export_as,
+    PEBRIDGEVC_OT_install_plugin,
+)
+
+
+def menu_func_export(self, context):
+    self.layout.operator(PEBRIDGEVC_OT_export_as.bl_idname, text="导出 PostEngineer PEVC (.pevc)")
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
+
+
+def unregister():
+    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+
+
+if __name__ == "__main__":
+    register()
