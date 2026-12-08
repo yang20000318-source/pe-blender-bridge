@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (2, 0, 6),
+    "version": (2, 0, 7),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1763,7 +1763,7 @@ def native_nodes(context, comparison=False):
 NATIVE_PROGRESS = None
 NATIVE_DIALOG_ACTIVE = False
 NATIVE_PROMPTED = set()
-NATIVE_PLUGIN_SHA256 = '1904297d52e203ccdd017d95de6091c894d46704878d435ee60d26355e497ad8'
+NATIVE_PLUGIN_SHA256 = 'e6a95b9f606e7e39f51b2814f2abcc987b4e1711bb01f59f017bbcd2dca9d837'
 
 
 class NativeProgressMixin:
