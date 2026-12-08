@@ -1,4 +1,4 @@
-> **1.3.11 原生测试版：** 两端都更新。PE 菜单「PE原生互导 → 发送选中到 Blender」，再在 Blender 点「接收 PE 模型」。Blender → PE 原生直发与 PE 确认保留；补上无材质中性灰、基础色纹理调制和第三张 ORM 的 AO 槽。PE → Blender 仅随包引用本机可读的贴图路径，不提取内嵌贴图。下面的 1.3.8 说明用于 PEVC 和旧 DH 通道。
+> **1.3.12 原生测试版：** 两端更新后，可在 PE 原生互导菜单发送选中到 Blender 或导入 Blender 模型，在 Blender 的 PE Bridge 面板发送或接收。PENB 仅内部使用。PE 按对象路径导入、不额外加父节点，并原位更新本版已导入的同路径模型。下文为旧 DH 通道和 PEVC 的说明。
 
 # PostEngineer Blender 互导插件 1.3.8
 

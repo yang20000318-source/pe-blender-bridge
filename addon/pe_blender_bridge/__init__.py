@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 11),
+    "version": (1, 3, 12),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1093,6 +1093,11 @@ def create_material(data):
         if not filename:
             return None
         image = bpy.data.images.load(filename, check_existing=True)
+        if data.get('native_pack') and not image.packed_file:
+            try:
+                image.pack()
+            except RuntimeError as exc:
+                print('PE Bridge: 贴图已链接，但未能打包：', exc)
         tex_node = material.node_tree.nodes.new("ShaderNodeTexImage")
         tex_node.label = label
         tex_node.name = label
@@ -1762,37 +1767,12 @@ class PE_OT_send_native(bpy.types.Operator):
                 path.unlink(missing_ok=True)
 
 
-class PE_OT_export_penb(bpy.types.Operator, ExportHelper):
-    bl_idname = "pe_bridge.export_penb"
-    bl_label = "导出选中为 PE 网格包"
-    filename_ext = ".penb"
-    filter_glob: StringProperty(default="*.penb", options={"HIDDEN"})
-
-    def execute(self, context):
-        path = Path(self.filepath)
-        staged = None
-        try:
-            nodes = native_nodes(context)
-            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-                staged = Path(handle.name)
-                penb.write_package(handle, nodes)
-            staged.replace(path)
-            self.report({"INFO"}, "已导出 %d 个静态网格" % len(nodes))
-            return {"FINISHED"}
-        except (OSError, ValueError, RuntimeError, OverflowError) as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
-        finally:
-            if staged is not None:
-                staged.unlink(missing_ok=True)
-
-
 def import_native_package(path):
     nodes = list(penb.iter_nodes(path))
     for node in nodes:
         if node.get('material'):
             raw = node['material']
-            node['material'] = dict(name=raw['name'], diffuse=argb_from_rgba(raw['rgba']),
+            node['material'] = dict(name=raw['name'], diffuse=argb_from_rgba(raw['rgba']), native_pack=True,
                                     opacity=raw['rgba'][3],
                                     **{key: {'filename': raw[key]} for key in penb.TEXTURE_KEYS if raw.get(key)})
     return import_scene_dict({"nodes": nodes})
@@ -1839,22 +1819,6 @@ class PE_OT_receive_native(bpy.types.Operator):
             return {'FINISHED'}
         self.report({'INFO'}, '已从 PE 接收 %d 个网格' % len(created))
         return {'FINISHED'}
-
-
-class PE_OT_import_penb(bpy.types.Operator, ImportHelper):
-    bl_idname = "pe_bridge.import_penb"
-    bl_label = "导入 PE 网格包"
-    filename_ext = ".penb"
-    filter_glob: StringProperty(default="*.penb", options={"HIDDEN"})
-
-    def execute(self, context):
-        try:
-            created = import_native_package(self.filepath)
-            self.report({"INFO"}, "已导入 %d 个静态网格" % len(created))
-            return {"FINISHED"}
-        except (OSError, ValueError, RuntimeError, EOFError) as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
 
 
 class PE_OT_export_to_pe(ExportTaskMixin, bpy.types.Operator):
@@ -2001,8 +1965,6 @@ class PE_PT_bridge_panel(bpy.types.Panel):
         native.label(text="原生静态网格测试（无 DH）")
         native.operator("pe_bridge.send_native", icon="EXPORT")
         native.operator("pe_bridge.receive_native", icon="IMPORT")
-        native.operator("pe_bridge.export_penb", icon="EXPORT")
-        native.operator("pe_bridge.import_penb", icon="IMPORT")
         prefs = addon_prefs()
         layout.prop(prefs, "legacy_dh_enabled")
         pending_count = 0
@@ -2052,8 +2014,6 @@ classes = (
     PE_OT_import_json,
     PE_OT_send_native,
     PE_OT_receive_native,
-    PE_OT_export_penb,
-    PE_OT_import_penb,
     PE_OT_export_to_pe,
     PE_OT_import_from_pe,
     PE_OT_start_listener,
