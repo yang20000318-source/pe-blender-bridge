@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 22),
+    "version": (1, 3, 23),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1764,6 +1764,7 @@ class NativeProgressMixin:
         if not context.window or bpy.app.background:
             return self.execute(context)
         self._steps = self.work(context)
+        self._next_step_at = time.monotonic()
         self._timer = context.window_manager.event_timer_add(.04, window=context.window)
         NATIVE_PROGRESS = (0.0, '准备互导')
         context.window_manager.progress_begin(0, 100)

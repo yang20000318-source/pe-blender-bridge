@@ -1,3 +1,5 @@
+> **Blender 1.3.23 hotfix:** Initialize timer state before the first transfer progress tick. The bundled PE plugin is unchanged (1.3.22).
+
 > **1.3.22 原生互导测试版：** PE 接收节点自动设为 PBR；双端发送与接收显示阶段和百分比。保留 1.3.20 贴图方向修复、1.3.21 导入后重新绑定贴图，以及 Blender 纯色同步。
 
 # PostEngineer Blender 互导插件 1.3.8
