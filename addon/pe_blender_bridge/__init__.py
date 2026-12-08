@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 25),
+    "version": (1, 3, 28),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1547,7 +1547,7 @@ def pe_listener_poll():
         mark_pending_files_seen()
         return 1.0
 
-    if IMPORT_DIALOG_ACTIVE or EXPORT_JOB is not None:
+    if IMPORT_DIALOG_ACTIVE or NATIVE_DIALOG_ACTIVE or NATIVE_PROGRESS is not None or EXPORT_JOB is not None:
         return 1.0
 
     if LISTENER_DIR and os.path.isdir(LISTENER_DIR):
@@ -1754,6 +1754,9 @@ def native_nodes(context, comparison=False):
 
 
 NATIVE_PROGRESS = None
+NATIVE_DIALOG_ACTIVE = False
+NATIVE_PROMPTED = set()
+NATIVE_PLUGIN_SHA256 = '373b0c790f10a01a936fe6f5657bfb9e9da9230a298c5e93d1dd763deefee530'
 
 
 class NativeProgressMixin:
@@ -1925,12 +1928,20 @@ class PE_OT_receive_native(NativeProgressMixin, bpy.types.Operator):
     bl_description = '导入 PE 端发送的下一份网格包，不会启动旧 DH 监听'
     bl_options = {'REGISTER', 'UNDO'}
 
+    package_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
     def work(self, context):
         files = native_inbox_files()
-        if not files:
+        if self.package_name:
+            path = next((file for file in files if file.name == self.package_name), None)
+            if path is None:
+                self.report({'WARNING'}, '这份模型已不在接收队列中。')
+                return {'CANCELLED'}
+        elif files:
+            path = files[0]
+        else:
             self.report({'WARNING'}, '没有待接收的模型。请在 PE 选中节点，再点「导出到 Blender」。')
             return {'CANCELLED'}
-        path = files[0]
         try:
             created = yield from import_native_steps(path)
         except (OSError, ValueError, RuntimeError, EOFError) as exc:
@@ -1943,6 +1954,145 @@ class PE_OT_receive_native(NativeProgressMixin, bpy.types.Operator):
             return {'FINISHED'}
         yield 1.0, '接收完成'
         self.report({'INFO'}, '已从 PE 接收 %d 个网格' % len(created))
+        return {'FINISHED'}
+
+
+class PE_OT_confirm_receive_native(bpy.types.Operator):
+    bl_idname = 'pe_bridge.confirm_receive_native'
+    bl_label = '收到 PE 模型'
+
+    package_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        global NATIVE_DIALOG_ACTIVE
+        if NATIVE_DIALOG_ACTIVE:
+            return {'CANCELLED'}
+        wm = context.window_manager
+        if 'confirm_text' in bpy.types.WindowManager.bl_rna.functions['invoke_props_dialog'].parameters:
+            result = wm.invoke_props_dialog(self, width=360, title=self.bl_label, confirm_text='导入模型')
+        else:
+            result = wm.invoke_props_dialog(self, width=360)
+        NATIVE_DIALOG_ACTIVE = 'RUNNING_MODAL' in result
+        return result
+
+    def draw(self, context):
+        self.layout.label(text='PE 发来了一份模型。', icon='IMPORT')
+        self.layout.label(text='是否导入到当前 Blender 场景？')
+
+    def execute(self, context):
+        global NATIVE_DIALOG_ACTIVE
+        NATIVE_DIALOG_ACTIVE = False
+        if not self.package_name:
+            return {'CANCELLED'}
+        result = bpy.ops.pe_bridge.receive_native('INVOKE_DEFAULT', package_name=self.package_name)
+        return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
+
+    def cancel(self, context):
+        global NATIVE_DIALOG_ACTIVE
+        NATIVE_DIALOG_ACTIVE = False
+
+
+def native_inbox_poll():
+    if bpy.app.background or NATIVE_DIALOG_ACTIVE or IMPORT_DIALOG_ACTIVE or NATIVE_PROGRESS is not None or EXPORT_JOB is not None:
+        return 1.0
+    wm = bpy.context.window_manager
+    if wm is None or not wm.windows:
+        return 1.0
+    files = native_inbox_files()
+    NATIVE_PROMPTED.intersection_update(path.name for path in files)
+    path = next((path for path in files if path.name not in NATIVE_PROMPTED), None)
+    if path is None:
+        return 1.0
+    window = bpy.context.window or wm.windows[0]
+    try:
+        with bpy.context.temp_override(window=window):
+            result = bpy.ops.pe_bridge.confirm_receive_native('INVOKE_DEFAULT', package_name=path.name)
+        if 'RUNNING_MODAL' in result:
+            # Cancel keeps this package available for manual reception, but does not re-prompt.
+            NATIVE_PROMPTED.add(path.name)
+    except RuntimeError as exc:
+        print(f'PE Bridge: could not show native receive prompt: {exc}')
+    return 1.0
+
+
+@bpy.app.handlers.persistent
+def reset_native_dialog_on_load(_dummy):
+    global NATIVE_DIALOG_ACTIVE
+    NATIVE_DIALOG_ACTIVE = False
+
+
+def pe_is_running():
+    import csv
+    if os.name != 'nt':
+        raise RuntimeError('PE 原生插件仅支持 Windows 版 PE')
+    tasklist = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'tasklist.exe'
+    try:
+        result = subprocess.run(
+            [str(tasklist), '/NH', '/FO', 'CSV', '/FI', 'IMAGENAME eq PostEngineer.exe'],
+            capture_output=True, text=True, errors='replace', check=True, timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise RuntimeError('无法确认 PE 是否已退出，未替换插件') from exc
+    return any(row and row[0].casefold() == 'postengineer.exe'
+               for row in csv.reader(result.stdout.splitlines()))
+
+
+def install_native_pe_plugin(install_dir):
+    plugins = install_dir if install_dir.name.casefold() == 'plugins' else install_dir / 'Plugins'
+    if not (plugins.parent / 'PostEngineer.exe').is_file():
+        raise RuntimeError('请选择包含 PostEngineer.exe 的 PE 安装目录，或其 Plugins 文件夹')
+    filename = 'PENativeBridge.plu'
+    source = Path(__file__).resolve().parent / 'payload' / filename
+    destination = plugins / filename
+    if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != NATIVE_PLUGIN_SHA256:
+        raise RuntimeError('安装包内的 PE 互导插件缺失或校验失败，请重新安装 Blender 互导插件')
+    if destination.is_file() and hashlib.sha256(destination.read_bytes()).hexdigest() == NATIVE_PLUGIN_SHA256:
+        return False
+    if pe_is_running():
+        raise RuntimeError('请先保存工程并退出 PE，再安装互导插件')
+    plugins.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix='.penative_install_', suffix='.tmp', dir=plugins)
+    os.close(fd)
+    staged = Path(temporary)
+    try:
+        shutil.copyfile(source, staged)
+        if hashlib.sha256(staged.read_bytes()).hexdigest() != NATIVE_PLUGIN_SHA256:
+            raise RuntimeError('安装文件校验失败，原插件未替换')
+        if destination.is_file():
+            from datetime import datetime
+            stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+            shutil.copyfile(destination, destination.with_name(f'{filename}.backup_{stamp}'))
+        os.replace(staged, destination)
+    finally:
+        staged.unlink(missing_ok=True)
+    return True
+
+
+class PE_OT_install_native_plugin(bpy.types.Operator):
+    bl_idname = 'pe_bridge.install_native_plugin'
+    bl_label = '安装互导插件到 PE'
+    bl_description = '更新 PE 原生模型互导插件；不改动动画插件或旧 DH'
+
+    directory: StringProperty(name='PE 安装目录', subtype='DIR_PATH')
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        try:
+            if not self.directory.strip():
+                raise RuntimeError('请选择 PE 安装目录')
+            changed = install_native_pe_plugin(Path(bpy.path.abspath(self.directory)).resolve())
+        except OSError as exc:
+            self.report({'ERROR'}, f'无法安装 PE 互导插件。请确认 PE 已退出并检查目录权限：{exc}')
+            return {'CANCELLED'}
+        except RuntimeError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        message = 'PE 互导插件已安装，打开 PE 后生效' if changed else 'PE 互导插件已是此版本，无需替换'
+        self.report({'INFO'}, message)
         return {'FINISHED'}
 
 
@@ -2098,8 +2248,8 @@ class PE_PT_bridge_panel(bpy.types.Panel):
         native.operator_context = 'INVOKE_DEFAULT'
         native.label(text="PE 原生互导")
         native.operator("pe_bridge.send_native", icon="EXPORT").comparison = False
-        native.operator("pe_bridge.send_native", text="发送材质 A/B 对照（仅测试场景）").comparison = True
         native.operator("pe_bridge.receive_native", icon="IMPORT")
+        native.operator("pe_bridge.install_native_plugin", text="安装互导插件到 PE…", icon="PLUGIN")
         prefs = addon_prefs()
         layout.prop(prefs, "legacy_dh_enabled")
         pending_count = 0
@@ -2149,6 +2299,8 @@ classes = (
     PE_OT_import_json,
     PE_OT_send_native,
     PE_OT_receive_native,
+    PE_OT_confirm_receive_native,
+    PE_OT_install_native_plugin,
     PE_OT_export_to_pe,
     PE_OT_import_from_pe,
     PE_OT_start_listener,
@@ -2170,6 +2322,9 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     pevc.register()
+    if not bpy.app.background:
+        bpy.app.handlers.load_pre.append(reset_native_dialog_on_load)
+        bpy.app.timers.register(native_inbox_poll, first_interval=1.0, persistent=True)
     if not bpy.app.timers.is_registered(ensure_listener_timer):
         bpy.app.timers.register(ensure_listener_timer, first_interval=1.0)
 
@@ -2177,6 +2332,12 @@ def register():
 def unregister():
     if EXPORT_JOB is not None or NATIVE_PROGRESS is not None:
         raise RuntimeError('请先等待当前导出结束，或取消后再禁用插件')
+    if bpy.app.timers.is_registered(native_inbox_poll):
+        bpy.app.timers.unregister(native_inbox_poll)
+    if reset_native_dialog_on_load in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(reset_native_dialog_on_load)
+    reset_native_dialog_on_load(None)
+    NATIVE_PROMPTED.clear()
     if bpy.app.timers.is_registered(ensure_listener_timer):
         bpy.app.timers.unregister(ensure_listener_timer)
     if bpy.app.timers.is_registered(pe_listener_poll):
