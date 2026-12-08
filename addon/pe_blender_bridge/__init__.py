@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through DH.dll",
@@ -19,13 +19,14 @@ import time
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, StringProperty
+from bpy.props import BoolProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Matrix
 
 
 DEFAULT_DH_DLL = ""
 DEFAULT_TEXTURE_CACHE_DIR = str(Path(tempfile.gettempdir()) / "pe_blender_texture_cache")
+DEFAULT_VERTEX_CACHE_DIR = r"D:\ruanjian\平台\PE-win-x64-202608051630-develop\Data"
 LISTENER_PROCESS = None
 LISTENER_DIR = None
 LISTENER_SEEN = set()
@@ -504,6 +505,125 @@ def export_scene_dict(selected_only):
         "user_data": "Blender PostEngineer bridge",
         "nodes": nodes,
     }
+
+
+def vertex_cache_dir():
+    prefs = addon_prefs()
+    configured = getattr(prefs, "vertex_cache_dir", "") if prefs else ""
+    if configured and configured.strip():
+        return Path(bpy.path.abspath(configured.strip()))
+    if Path(DEFAULT_VERTEX_CACHE_DIR).is_dir():
+        return Path(DEFAULT_VERTEX_CACHE_DIR)
+    return Path(tempfile.gettempdir()) / "pe_vertex_cache"
+
+
+def vertex_cache_fps():
+    prefs = addon_prefs()
+    override = int(getattr(prefs, "vertex_cache_fps", 0)) if prefs else 0
+    if override > 0:
+        return override
+    return max(1, int(bpy.context.scene.render.fps))
+
+
+def vertex_cache_frame_range():
+    scene = bpy.context.scene
+    prefs = addon_prefs()
+    use_preview = bool(getattr(prefs, "vertex_cache_use_preview_range", False)) if prefs else False
+    if use_preview and scene.use_preview_range:
+        return int(scene.frame_preview_start), int(scene.frame_preview_end)
+    return int(scene.frame_start), int(scene.frame_end)
+
+
+def pe_cache_point(co):
+    return (co.x, co.z, -co.y)
+
+
+def collect_vertex_cache_frame(obj, depsgraph):
+    obj_eval = obj.evaluated_get(depsgraph)
+    mesh = obj_eval.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+    try:
+        mesh.calc_loop_triangles()
+        matrix = obj_eval.matrix_world
+        points = []
+        for vertex in mesh.vertices:
+            co = matrix @ vertex.co
+            points.extend(pe_cache_point(co))
+
+        faces = []
+        for tri in mesh.loop_triangles:
+            faces.extend(int(index) for index in tri.vertices)
+        return points, faces
+    finally:
+        obj_eval.to_mesh_clear()
+
+
+def export_vertex_cache_file(obj, filepath):
+    if obj is None or obj.type != "MESH":
+        raise RuntimeError("请选择一个带动画的网格对象")
+
+    frame_start, frame_end = vertex_cache_frame_range()
+    if frame_end < frame_start:
+        raise RuntimeError("点缓存结束帧不能小于开始帧")
+
+    scene = bpy.context.scene
+    original_frame = scene.frame_current
+    frames = []
+    base_faces = None
+    base_point_count = None
+
+    try:
+        for frame in range(frame_start, frame_end + 1):
+            scene.frame_set(frame)
+            bpy.context.view_layer.update()
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            points, faces = collect_vertex_cache_frame(obj, depsgraph)
+            point_count = len(points) // 3
+            if base_point_count is None:
+                base_point_count = point_count
+                base_faces = faces
+            elif point_count != base_point_count:
+                raise RuntimeError("点缓存拓扑变化：第 %d 帧顶点数不同" % frame)
+            elif faces != base_faces:
+                raise RuntimeError("点缓存拓扑变化：第 %d 帧三角面索引不同" % frame)
+            frames.append(points)
+    finally:
+        scene.frame_set(original_frame)
+        bpy.context.view_layer.update()
+
+    if not frames or base_point_count is None or not base_faces:
+        raise RuntimeError("没有采样到点缓存数据")
+
+    filepath = Path(filepath)
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    face_count = len(base_faces) // 3
+    with filepath.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write("PEVCACHE 1\n")
+        handle.write("pcount %d\n" % base_point_count)
+        handle.write("faceCount %d\n" % face_count)
+        handle.write("fps %d\n" % vertex_cache_fps())
+        handle.write("faces\n")
+        handle.write(" ".join(str(index) for index in base_faces))
+        handle.write("\n")
+        handle.write("frames %d\n" % len(frames))
+        for index, points in enumerate(frames):
+            handle.write("frame %d\n" % index)
+            handle.write(" ".join(("%.6f" % value).rstrip("0").rstrip(".") if abs(value) > 1e-8 else "0" for value in points))
+            handle.write("\n")
+    return str(filepath), len(frames), base_point_count, face_count
+
+
+def export_data_to_pe(data):
+    suppress_listener_dialogs(30.0)
+    stop_listener_process()
+    cleanup_stale_bridge_listeners()
+    try:
+        with tempfile.TemporaryDirectory(prefix="pe_blender_") as temp_dir:
+            json_path = str(Path(temp_dir) / "scene.json")
+            write_json(json_path, data)
+            run_bridge("export", input_path=json_path)
+    finally:
+        suppress_listener_dialogs(5.0)
+        start_listener_process()
 
 
 def create_material(data):
@@ -1085,12 +1205,31 @@ class PEBlenderBridgePreferences(bpy.types.AddonPreferences):
         subtype="DIR_PATH",
         default=DEFAULT_TEXTURE_CACHE_DIR,
     )
+    vertex_cache_dir: StringProperty(
+        name="点缓存目录",
+        subtype="DIR_PATH",
+        default=DEFAULT_VERTEX_CACHE_DIR,
+    )
+    vertex_cache_use_preview_range: BoolProperty(
+        name="点缓存使用预览范围",
+        default=False,
+    )
+    vertex_cache_fps: IntProperty(
+        name="点缓存帧率",
+        min=0,
+        max=240,
+        default=0,
+        description="0表示使用Blender场景帧率",
+    )
 
     def draw(self, context):
         layout = self.layout
         layout.prop(self, "bridge_exe")
         layout.prop(self, "dh_dll")
         layout.prop(self, "texture_cache_dir")
+        layout.prop(self, "vertex_cache_dir")
+        layout.prop(self, "vertex_cache_use_preview_range")
+        layout.prop(self, "vertex_cache_fps")
         resolved = resolve_dh_dll()
         layout.label(text="当前 DH.dll：" + (resolved if resolved else "未找到"))
 
@@ -1133,19 +1272,39 @@ class PE_OT_export_to_pe(bpy.types.Operator):
             self.report({"WARNING"}, "没有可导出的网格对象")
             return {"CANCELLED"}
 
-        suppress_listener_dialogs(30.0)
-        stop_listener_process()
-        cleanup_stale_bridge_listeners()
-        try:
-            with tempfile.TemporaryDirectory(prefix="pe_blender_") as temp_dir:
-                json_path = str(Path(temp_dir) / "scene.json")
-                write_json(json_path, data)
-                run_bridge("export", input_path=json_path)
-        finally:
-            suppress_listener_dialogs(5.0)
-            start_listener_process()
+        export_data_to_pe(data)
 
         self.report({"INFO"}, "已发送 %d 个节点到 PE" % len(data["nodes"]))
+        return {"FINISHED"}
+
+
+class PE_OT_export_animation_to_pe(bpy.types.Operator):
+    bl_idname = "pe_bridge.export_animation_to_pe"
+    bl_label = "导出选中动画到 PE"
+
+    def execute(self, context):
+        obj = context.object
+        if obj is None or obj.type != "MESH":
+            self.report({"WARNING"}, "请选择一个带动画的网格对象")
+            return {"CANCELLED"}
+
+        data = export_scene_dict(True)
+        if not data["nodes"]:
+            self.report({"WARNING"}, "没有可导出的实体模型")
+            return {"CANCELLED"}
+
+        cache_path = vertex_cache_dir() / "pe_vertex_cache_demo.pvcache"
+        try:
+            export_data_to_pe(data)
+            path, frame_count, point_count, face_count = export_vertex_cache_file(obj, cache_path)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        self.report(
+            {"INFO"},
+            "已导出实体到PE，并写入点缓存 %s 帧=%d 点=%d 面=%d" % (path, frame_count, point_count, face_count),
+        )
         return {"FINISHED"}
 
 
@@ -1275,6 +1434,7 @@ class PE_PT_bridge_panel(bpy.types.Panel):
         op.selected_only = True
         op = col.operator("pe_bridge.export_to_pe", text="导出场景到 PE")
         op.selected_only = False
+        col.operator("pe_bridge.export_animation_to_pe", text="导出选中动画到 PE")
         pending_count = len(pending_import_files())
         import_text = "导入待处理模型" if pending_count else "从 PE 导入模型"
         col.operator("pe_bridge.import_from_pe", text=import_text)
@@ -1294,6 +1454,7 @@ classes = (
     PE_OT_export_json,
     PE_OT_import_json,
     PE_OT_export_to_pe,
+    PE_OT_export_animation_to_pe,
     PE_OT_import_from_pe,
     PE_OT_start_listener,
     PE_OT_stop_listener,
