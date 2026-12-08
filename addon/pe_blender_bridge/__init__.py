@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (2, 0, 9),
+    "version": (2, 0, 10),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1236,7 +1236,7 @@ def apply_import_normals(mesh, normals):
     mesh.update()
 
 
-def restore_native_hierarchy(meshes_by_path, collection):
+def restore_native_hierarchy(meshes_by_path, collection, ancestor_matrices):
     # A field that owns multiple geometry records still has one PE node.
     objects_by_path = {}
     links = []
@@ -1275,7 +1275,10 @@ def restore_native_hierarchy(meshes_by_path, collection):
     bpy.context.view_layer.update()
     for group, mesh in axis_groups:
         group.matrix_world = mesh.matrix_world.copy()
-    if axis_groups:
+    for path, obj in objects_by_path.items():
+        if obj.type == 'EMPTY' and path in ancestor_matrices:
+            obj.matrix_world = blender_axis_matrix() @ matrix_from_3x4(ancestor_matrices[path])
+    if axis_groups or ancestor_matrices:
         bpy.context.view_layer.update()
     # Keep the original world poses, including when ancestor scales are non-uniform.
     inverses = {parent: parent.matrix_world.inverted_safe() for parent in {p for _, p in links}}
@@ -1287,6 +1290,7 @@ def restore_native_hierarchy(meshes_by_path, collection):
 def import_scene_steps(scene_data):
     created = []
     meshes_by_path = {}
+    ancestor_matrices = {}
     collection = bpy.context.collection
     nodes = scene_data.get("nodes", [])
     # Legacy DH streams nodes without a known total.
@@ -1294,6 +1298,9 @@ def import_scene_steps(scene_data):
     for index, node in enumerate(nodes):
         if total:
             yield 0.5 + 0.48 * index / total, "建立 Blender 网格和材质"
+        if node.get("pe_ancestor"):
+            ancestor_matrices[node["pe_path"]] = node["world_matrix"]
+            continue
         mesh_data = node.get("mesh")
         if not mesh_data:
             continue
@@ -1350,7 +1357,7 @@ def import_scene_steps(scene_data):
 
     if meshes_by_path:
         yield 0.98, "恢复 PE 节点层级"
-        restore_native_hierarchy(meshes_by_path, collection)
+        restore_native_hierarchy(meshes_by_path, collection, ancestor_matrices)
 
     bpy.ops.object.select_all(action="DESELECT")
     for obj in created:
@@ -1823,7 +1830,7 @@ def native_nodes(context, comparison=False):
 NATIVE_PROGRESS = None
 NATIVE_DIALOG_ACTIVE = False
 NATIVE_PROMPTED = set()
-NATIVE_PLUGIN_SHA256 = 'bb09e28ea2dc8747094ce8652f6c8f2e1b82c4f21eb4e82817e736ee1388ef26'
+NATIVE_PLUGIN_SHA256 = '5ed52962998a05ba94787b335debf2dcfca3f02ab67cccd9c55e934c0e736a8c'
 
 
 class NativeProgressMixin:

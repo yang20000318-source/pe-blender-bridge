@@ -120,6 +120,15 @@ def open_nodes(path):
         yield handle, read_nodes(handle)
 
 
+def native_path(value):
+    for root in (b'/scene/model/', b'/scene/modules/main/model/'):
+        if value.startswith(root):
+            parts = tuple(value[len(root):].decode('gb18030', errors='replace').split('/'))
+            if all(parts) and not any('\0' in part for part in parts):
+                return (root, *parts)
+    return None
+
+
 def read_nodes(handle):
     size = os.fstat(handle.fileno()).st_size
 
@@ -150,21 +159,14 @@ def read_nodes(handle):
     if read(8) != MAGIC:
         raise ValueError('不是 PE Native Bridge 网格包')
     version, count = unpack('<II')
-    if version not in (1, 2, 3) or not 0 < count <= 100000:
+    if version not in (1, 2, 3, 4) or not 0 < count <= 100000:
         raise ValueError('网格包版本或对象数无效')
     for _ in range(count):
         length, = unpack('<I')
         if length > 1024 * 1024:
             raise ValueError('对象名过长')
         source_name = read(length)
-        source_path = None
-        for root in (b'/scene/model/', b'/scene/modules/main/model/'):
-            if source_name.startswith(root):
-                # Use the PENB name encoding. Blender's own Windows code page can be UTF-8.
-                parts = tuple(source_name[len(root):].decode('gb18030', errors='replace').split('/'))
-                if all(parts) and not any('\0' in part for part in parts):
-                    source_path = parts
-                break
+        source_path = native_path(source_name)
         name = (source_path[-1] if source_path else
                 source_name.decode('gb18030', errors='replace').replace('/', '_').replace('\\', '_'))
         v, paths, comp, f = unpack('<4i')
@@ -190,7 +192,7 @@ def read_nodes(handle):
                 'uv_layers': [{'name': 'UVMap', 'coords': uv0, 'faces': faces}] if paths else []}
         node = {'name': name, 'world_matrix': [mat[i] for i in (0,1,2,4,5,6,8,9,10,12,13,14)], 'mesh': mesh}
         if source_path is not None:
-            node['pe_path'] = (root, *source_path)
+            node['pe_path'] = source_path
         if version >= 2:
             present, = unpack('<I')
             if present not in (0, 1):
@@ -219,5 +221,23 @@ def read_nodes(handle):
                         mat_data[key + '_name'] = texture_name
                 node['material'] = mat_data
         yield node
+    if version == 4:
+        ancestors, = unpack('<I')
+        if ancestors > 100000:
+            raise ValueError('父节点数量超限')
+        seen = set()
+        for _ in range(ancestors):
+            length, = unpack('<I')
+            if not 0 < length <= 1024 * 1024:
+                raise ValueError('父节点路径长度无效')
+            path = native_path(read(length))
+            if path is None or path in seen:
+                raise ValueError('父节点路径无效或重复')
+            seen.add(path)
+            mat = unpack('<16f')
+            if not all(map(math.isfinite, mat)) or mat[15] != 1:
+                raise ValueError('父节点世界矩阵无效')
+            yield {'pe_path': path, 'pe_ancestor': True,
+                   'world_matrix': [mat[i] for i in (0,1,2,4,5,6,8,9,10,12,13,14)]}
     if handle.read(1):
         raise ValueError('网格包包含多余数据')
