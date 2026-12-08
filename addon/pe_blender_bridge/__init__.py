@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (2, 0, 0),
+    "version": (2, 0, 1),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -344,7 +344,8 @@ def ensure_parent_path(path):
 def texture_dto_from_image(image):
     if image is None:
         return None
-    path = cache_image_file(image)
+    source = bpy.path.abspath(image.filepath) if image.filepath else ''
+    path = source if source and os.path.isfile(source) else cache_image_file(image)
     return {
         "name": image.name,
         "filename": path,
@@ -1093,6 +1094,9 @@ def create_material(data):
         if not filename:
             return None
         image = bpy.data.images.load(filename, check_existing=True)
+        texture_name = texture.get('name') if isinstance(texture, dict) else None
+        if texture_name:
+            image.name = texture_name
         if data.get('native_pack') and not image.packed_file:
             try:
                 image.pack()
@@ -1694,6 +1698,7 @@ def native_node_steps(context, comparison=False):
             for channel, tex in find_material_textures(mat).items():
                 if tex and tex.get('filename'):
                     data[channel] = str(Path(tex['filename']).resolve())
+                    data[channel + '_name'] = tex.get('name') or Path(tex['filename']).stem
             materials[key] = data
         return materials[key]
 
@@ -1756,7 +1761,7 @@ def native_nodes(context, comparison=False):
 NATIVE_PROGRESS = None
 NATIVE_DIALOG_ACTIVE = False
 NATIVE_PROMPTED = set()
-NATIVE_PLUGIN_SHA256 = '31c9e7ceb2a3a90b2e44eedf46c1e9f8c6b8131a766a217e0cc5b69a2977d245'
+NATIVE_PLUGIN_SHA256 = 'c8b75918b8f5a877b2e0b328791c56d29d5d91cdd93fbe3dbc92adb4a8c3df45'
 
 
 class NativeProgressMixin:
@@ -1897,7 +1902,9 @@ def import_native_steps(path):
             raw = node['material']
             node['material'] = dict(name=raw['name'], diffuse=argb_from_rgba(raw['rgba']), native_pack=True,
                                     opacity=raw['rgba'][3],
-                                    **{key: {'filename': raw[key]} for key in penb.TEXTURE_KEYS if raw.get(key)})
+                                    **{key: {'filename': raw[key],
+                                             'name': raw.get(key + '_name') or Path(raw[key]).stem}
+                                       for key in penb.TEXTURE_KEYS if raw.get(key)})
     return (yield from import_scene_steps({"nodes": nodes}))
 
 

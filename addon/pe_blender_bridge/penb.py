@@ -6,6 +6,7 @@ import os
 import struct
 
 TEXTURE_KEYS = ('diffuse_texture', 'bump_texture', 'orm_texture')
+TEXTURE_NAME_KEYS = tuple(key + '_name' for key in TEXTURE_KEYS)
 MAGIC = b'PENBRG1\0'
 LIMIT = 100_000_000
 
@@ -21,7 +22,7 @@ def _vector(handle, kind, values):
 def write_package_steps(handle, nodes):
     if not 0 < len(nodes) <= 100000:
         raise ValueError('没有可导出的网格，或网格对象数量超限')
-    version = 2 if any(n.get('material') for n in nodes) else 1
+    version = 3 if any(n.get('material') for n in nodes) else 1
     handle.write(MAGIC + struct.pack('<II', version, len(nodes)))
     for index, node in enumerate(nodes):
         yield 0.55 + 0.4 * index / len(nodes), "打包模型与材质"
@@ -82,7 +83,7 @@ def write_package_steps(handle, nodes):
         for kind, values in (('f', points), ('f', ns), ('f', uvs), ('f', []), ('I', indices)):
             _vector(handle, kind, values)
 
-        if version == 2:
+        if version >= 2:
             material = node.get('material')
             handle.write(struct.pack('<I', int(bool(material))))
             if material:
@@ -90,8 +91,11 @@ def write_package_steps(handle, nodes):
                 if len(rgba) != 4 or not all(0 <= c <= 1 for c in rgba):
                     raise ValueError('材质颜色无效')
                 handle.write(struct.pack('<4f', *rgba))
-                for key in ('name', *TEXTURE_KEYS):
-                    text = material.get(key) or ''
+                keys = ('name', *TEXTURE_KEYS) if version == 2 else None
+                texts = ([material.get(key) or '' for key in keys] if keys else
+                         [material.get('name') or ''] + [text for key in TEXTURE_KEYS
+                          for text in (material.get(key) or '', material.get(key + '_name') or '')])
+                for text in texts:
                     if '\0' in text:
                         raise ValueError('材质文本无效')
                     encoded = text.encode('utf-8')
@@ -146,7 +150,7 @@ def read_nodes(handle):
     if read(8) != MAGIC:
         raise ValueError('不是 PE Native Bridge 网格包')
     version, count = unpack('<II')
-    if version not in (1, 2) or not 0 < count <= 100000:
+    if version not in (1, 2, 3) or not 0 < count <= 100000:
         raise ValueError('网格包版本或对象数无效')
     for _ in range(count):
         length, = unpack('<I')
@@ -175,7 +179,7 @@ def read_nodes(handle):
                 'normals': [normals[i] for i in ids] if normals else [],
                 'uv_layers': [{'name': 'UVMap', 'coords': uv0, 'faces': faces}] if paths else []}
         node = {'name': name, 'world_matrix': [mat[i] for i in (0,1,2,4,5,6,8,9,10,12,13,14)], 'mesh': mesh}
-        if version == 2:
+        if version >= 2:
             present, = unpack('<I')
             if present not in (0, 1):
                 raise ValueError('无效的材质标记')
@@ -184,7 +188,8 @@ def read_nodes(handle):
                 if not all(0 <= c <= 1 for c in rgba):
                     raise ValueError('无效的材质颜色')
                 mat_data = {'rgba': rgba}
-                for key in ('name', *TEXTURE_KEYS):
+                keys = ('name', *TEXTURE_KEYS)
+                for key in keys:
                     length, = unpack('<I')
                     if length > 32768:
                         raise ValueError('材质文本过长')
@@ -192,6 +197,14 @@ def read_nodes(handle):
                     if '\0' in text:
                         raise ValueError('材质文本无效')
                     mat_data[key] = text
+                    if version >= 3 and key != 'name':
+                        length, = unpack('<I')
+                        if length > 32768:
+                            raise ValueError('贴图名称过长')
+                        texture_name = read(length).decode('utf-8')
+                        if '\0' in texture_name:
+                            raise ValueError('贴图名称无效')
+                        mat_data[key + '_name'] = texture_name
                 node['material'] = mat_data
         yield node
     if handle.read(1):
