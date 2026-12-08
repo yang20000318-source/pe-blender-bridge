@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (2, 0, 7),
+    "version": (2, 0, 8),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1236,8 +1236,58 @@ def apply_import_normals(mesh, normals):
     mesh.update()
 
 
+def restore_native_hierarchy(meshes_by_path, collection):
+    # A field that owns multiple geometry records still has one PE node.
+    objects_by_path = {}
+    links = []
+    axis_groups = []
+    for path, meshes in meshes_by_path.items():
+        if len(meshes) == 1:
+            objects_by_path[path] = meshes[0]
+        else:
+            for part, mesh in enumerate(meshes, 1):
+                mesh.name = f"{path[-1]}_Part{part:02d}"
+            group = bpy.data.objects.new(path[-1], None)
+            group.empty_display_type = "PLAIN_AXES"
+            collection.objects.link(group)
+            objects_by_path[path] = group
+            axis_groups.append((group, meshes[0]))
+            links.extend((mesh, group) for mesh in meshes)
+
+    # Each path starts with its PE scene root, which is just a namespace.
+    for path in meshes_by_path:
+        child_path = path
+        while len(child_path) > 2:
+            parent_path = child_path[:-1]
+            parent = objects_by_path.get(parent_path)
+            if parent is not None:
+                links.append((objects_by_path[child_path], parent))
+                break
+            parent = bpy.data.objects.new(parent_path[-1], None)
+            parent.empty_display_type = "PLAIN_AXES"
+            collection.objects.link(parent)
+            objects_by_path[parent_path] = parent
+            links.append((objects_by_path[child_path], parent))
+            child_path = parent_path
+
+    if not links:
+        return
+    bpy.context.view_layer.update()
+    for group, mesh in axis_groups:
+        group.matrix_world = mesh.matrix_world.copy()
+    if axis_groups:
+        bpy.context.view_layer.update()
+    # Keep the original world poses, including when ancestor scales are non-uniform.
+    inverses = {parent: parent.matrix_world.inverted_safe() for parent in {p for _, p in links}}
+    for child, parent in links:
+        child.parent = parent
+        child.matrix_parent_inverse = inverses[parent]
+
+
 def import_scene_steps(scene_data):
     created = []
+    meshes_by_path = {}
+    collection = bpy.context.collection
     nodes = scene_data.get("nodes", [])
     # Legacy DH streams nodes without a known total.
     total = len(nodes) if hasattr(nodes, "__len__") else None
@@ -1249,7 +1299,11 @@ def import_scene_steps(scene_data):
             continue
 
         name = node.get("name") or "PE_Object"
-        parent, leaf_name = ensure_parent_path(name)
+        pe_path = node.get("pe_path")
+        if pe_path:
+            parent, leaf_name = None, name
+        else:
+            parent, leaf_name = ensure_parent_path(name)
 
         mesh = bpy.data.meshes.new(leaf_name + "_mesh")
         mesh.from_pydata(mesh_data.get("vertices", []), [], mesh_data.get("faces", []))
@@ -1285,12 +1339,18 @@ def import_scene_steps(scene_data):
                         uv_layer.data[loop_index].uv = (uv[0], uv[1])
 
         obj = bpy.data.objects.new(leaf_name, mesh)
-        bpy.context.collection.objects.link(obj)
+        collection.objects.link(obj)
         if parent:
             obj.parent = parent
         obj.matrix_world = blender_axis_matrix() @ matrix_from_3x4(node.get("world_matrix"))
+        if pe_path:
+            meshes_by_path.setdefault(pe_path, []).append(obj)
         created.append(obj)
         del node, mesh_data
+
+    if meshes_by_path:
+        yield 0.98, "恢复 PE 节点层级"
+        restore_native_hierarchy(meshes_by_path, collection)
 
     bpy.ops.object.select_all(action="DESELECT")
     for obj in created:

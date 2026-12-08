@@ -156,7 +156,17 @@ def read_nodes(handle):
         length, = unpack('<I')
         if length > 1024 * 1024:
             raise ValueError('对象名过长')
-        name = read(length).decode('gb18030', errors='replace').replace('/', '_').replace('\\', '_')
+        source_name = read(length)
+        source_path = None
+        for root in (b'/scene/model/', b'/scene/modules/main/model/'):
+            if source_name.startswith(root):
+                # Use the PENB name encoding. Blender's own Windows code page can be UTF-8.
+                parts = tuple(source_name[len(root):].decode('gb18030', errors='replace').split('/'))
+                if all(parts) and not any('\0' in part for part in parts):
+                    source_path = parts
+                break
+        name = (source_path[-1] if source_path else
+                source_name.decode('gb18030', errors='replace').replace('/', '_').replace('\\', '_'))
         v, paths, comp, f = unpack('<4i')
         if not (0 < v <= LIMIT and 0 < f <= LIMIT and 0 <= paths <= 8 and 0 <= comp <= 4):
             raise ValueError('网格包尺寸无效')
@@ -179,6 +189,8 @@ def read_nodes(handle):
                 'normals': [normals[i] for i in ids] if normals else [],
                 'uv_layers': [{'name': 'UVMap', 'coords': uv0, 'faces': faces}] if paths else []}
         node = {'name': name, 'world_matrix': [mat[i] for i in (0,1,2,4,5,6,8,9,10,12,13,14)], 'mesh': mesh}
+        if source_path is not None:
+            node['pe_path'] = (root, *source_path)
         if version >= 2:
             present, = unpack('<I')
             if present not in (0, 1):
