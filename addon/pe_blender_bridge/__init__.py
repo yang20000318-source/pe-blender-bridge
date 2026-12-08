@@ -1093,7 +1093,9 @@ def create_material(data):
         filename = resolve_texture_filename(texture)
         if not filename:
             return None
-        image = bpy.data.images.load(filename, check_existing=True)
+        # Always reload the file. PE can reuse the same texture basename for a
+        # later model; check_existing=True would keep Blender's old pixels.
+        image = bpy.data.images.load(filename, check_existing=False)
         texture_name = texture.get('name') if isinstance(texture, dict) else None
         if texture_name:
             image.name = texture_name
@@ -1761,7 +1763,7 @@ def native_nodes(context, comparison=False):
 NATIVE_PROGRESS = None
 NATIVE_DIALOG_ACTIVE = False
 NATIVE_PROMPTED = set()
-NATIVE_PLUGIN_SHA256 = '8836b4e308d0508c880519ac67465321c5dcf1cf454b3a2ccb04f5f5fa97efe7'
+NATIVE_PLUGIN_SHA256 = '7fcf1ed8068ee5941ecb19f005f1afe8d25ccd153f7483e80ae39737d8f52c0d'
 
 
 class NativeProgressMixin:
@@ -1975,11 +1977,28 @@ class PE_OT_confirm_receive_native(bpy.types.Operator):
         if NATIVE_DIALOG_ACTIVE:
             return {'CANCELLED'}
         wm = context.window_manager
+        # Blender positions property dialogs around the mouse. Temporarily place
+        # the cursor at the active window center so the receive prompt opens there.
+        restore_cursor = (getattr(event, 'mouse_x', -1), getattr(event, 'mouse_y', -1))
+        try:
+            if context.window and context.window.width > 0 and context.window.height > 0:
+                context.window.cursor_warp(context.window.width // 2, context.window.height // 2)
+        except (AttributeError, RuntimeError):
+            restore_cursor = (-1, -1)
         if 'confirm_text' in bpy.types.WindowManager.bl_rna.functions['invoke_props_dialog'].parameters:
             result = wm.invoke_props_dialog(self, width=360, title=self.bl_label, confirm_text='导入模型')
         else:
             result = wm.invoke_props_dialog(self, width=360)
         NATIVE_DIALOG_ACTIVE = 'RUNNING_MODAL' in result
+        if restore_cursor[0] >= 0 and restore_cursor[1] >= 0:
+            def restore():
+                try:
+                    if context.window:
+                        context.window.cursor_warp(*restore_cursor)
+                except (AttributeError, RuntimeError):
+                    pass
+                return None
+            bpy.app.timers.register(restore, first_interval=0.15)
         return result
 
     def draw(self, context):
