@@ -1,4 +1,6 @@
-# PostEngineer Blender 互导插件 1.3.6
+# PostEngineer Blender 互导插件 1.3.7 原生桥接测试版
+
+1.3.7：Blender 到 PE 的静态模型导出优先使用 `PENativeBridgeHost.exe` 与 PE 端 `PENativeBridge.plu`，不再经过 `DH.dll`。当前原生链路支持对象名称、网格、面角法线、第一套 UV 和世界矩阵；材质贴图、完整层级以及 PE 到 Blender 仍由原 DH 链路保留并将在后续迁移。缺少原生桥接程序时自动回退 1.3.6 的 DH 导出。
 
 1.3.6 修复：PE 模型导入/导出完成后解除本次事件回调，避免旧场景和网格缓存被 PE 长期保留。
 
