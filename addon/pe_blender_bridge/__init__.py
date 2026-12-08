@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 23),
+    "version": (1, 3, 24),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1229,8 +1229,11 @@ def apply_import_normals(mesh, normals):
 def import_scene_steps(scene_data):
     created = []
     nodes = scene_data.get("nodes", [])
+    # Legacy DH streams nodes without a known total.
+    total = len(nodes) if hasattr(nodes, "__len__") else None
     for index, node in enumerate(nodes):
-        yield 0.5 + 0.48 * index / len(nodes), "建立 Blender 网格和材质"
+        if total:
+            yield 0.5 + 0.48 * index / total, "建立 Blender 网格和材质"
         mesh_data = node.get("mesh")
         if not mesh_data:
             continue
