@@ -1,10 +1,10 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 8),
+    "version": (1, 3, 9),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
-    "description": "Exchange mesh scene data between Blender and PostEngineer through DH.dll",
+    "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
     "category": "Import-Export",
 }
 
@@ -34,6 +34,10 @@ _pevc_spec = importlib.util.spec_from_file_location(__name__ + ".pevc", Path(__f
 pevc = importlib.util.module_from_spec(_pevc_spec)
 _pevc_spec.loader.exec_module(pevc)
 pevc.ADDON_ID = __name__
+_penb_spec = importlib.util.spec_from_file_location(__name__ + ".penb", Path(__file__).with_name("penb.py"))
+penb = importlib.util.module_from_spec(_penb_spec)
+_penb_spec.loader.exec_module(penb)
+
 
 DEFAULT_DH_DLL = ""
 DEFAULT_TEXTURE_CACHE_DIR = str(Path(tempfile.gettempdir()) / "pe_blender_texture_cache")
@@ -471,7 +475,7 @@ def export_material(material):
     }
 
 
-def export_object(obj, depsgraph):
+def export_object(obj, depsgraph, geometry_only=False):
     obj_eval = obj.evaluated_get(depsgraph)
     mesh = obj_eval.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
     try:
@@ -533,7 +537,7 @@ def export_object(obj, depsgraph):
                 "material_ids": material_ids,
                 "smooth_groups": smooth_groups,
             },
-            "material": export_material(material),
+            "material": None if geometry_only else export_material(material),
         }
     finally:
         obj_eval.to_mesh_clear()
@@ -1207,61 +1211,11 @@ def apply_import_normals(mesh, normals):
         for index in range(len(mesh.loops))
     ]
 
-    if bpy.app.version >= (5, 2, 0):
-        accum = [[0.0, 0.0, 0.0] for _ in mesh.vertices]
-        counts = [0] * len(mesh.vertices)
-        for loop_index, loop in enumerate(mesh.loops):
-            vertex_index = loop.vertex_index
-            normal = loop_normals[loop_index]
-            accum[vertex_index][0] += normal[0]
-            accum[vertex_index][1] += normal[1]
-            accum[vertex_index][2] += normal[2]
-            counts[vertex_index] += 1
-
-        vertex_normals = []
-        for vertex_index, total in enumerate(accum):
-            if counts[vertex_index]:
-                vertex_normals.append(normalized_normal(total))
-            else:
-                vertex_normals.append((0.0, 0.0, 1.0))
-
-        mesh.normals_split_custom_set_from_vertices(vertex_normals)
-    else:
-        mesh.normals_split_custom_set(loop_normals)
-
+    setter = getattr(mesh, "normals_split_custom_set", None)
+    if setter is None:
+        return
+    setter(loop_normals)
     mesh.update()
-
-
-def split_mesh_for_blender52_normals(mesh_data):
-    vertices = mesh_data.get("vertices", [])
-    faces = mesh_data.get("faces", [])
-    normals = mesh_data.get("normals", [])
-    loop_count = sum(len(face) for face in faces)
-    if not vertices or not faces or len(normals) != loop_count:
-        return mesh_data, None
-
-    split_vertices = []
-    split_faces = []
-    vertex_normals = []
-    loop_index = 0
-    for face in faces:
-        split_face = []
-        for vertex_index in face:
-            if vertex_index < 0 or vertex_index >= len(vertices):
-                loop_index += 1
-                continue
-            split_face.append(len(split_vertices))
-            split_vertices.append(vertices[vertex_index])
-            vertex_normals.append(normalized_normal(normals[loop_index]))
-            loop_index += 1
-        if len(split_face) >= 3:
-            split_faces.append(split_face)
-
-    split_data = dict(mesh_data)
-    split_data["vertices"] = split_vertices
-    split_data["faces"] = split_faces
-    split_data["normals"] = []
-    return split_data, vertex_normals
 
 
 def import_scene_dict(scene_data):
@@ -1270,10 +1224,6 @@ def import_scene_dict(scene_data):
         mesh_data = node.get("mesh")
         if not mesh_data:
             continue
-
-        vertex_normals = None
-        if bpy.app.version >= (5, 2, 0):
-            mesh_data, vertex_normals = split_mesh_for_blender52_normals(mesh_data)
 
         name = node.get("name") or "PE_Object"
         parent, leaf_name = ensure_parent_path(name)
@@ -1293,21 +1243,10 @@ def import_scene_dict(scene_data):
             if index < len(mesh.polygons):
                 mesh.polygons[index].use_smooth = int(smooth_group) != 0
 
-        if vertex_normals and len(vertex_normals) == len(mesh.vertices):
-            try:
-                for poly in mesh.polygons:
-                    poly.use_smooth = True
-                mesh.normals_split_custom_set_from_vertices(vertex_normals)
-                mesh.update()
-            except Exception:
-                for poly in mesh.polygons:
-                    poly.use_smooth = True
-        else:
-            try:
-                apply_import_normals(mesh, mesh_data.get("normals", []))
-            except Exception:
-                for poly in mesh.polygons:
-                    poly.use_smooth = True
+        try:
+            apply_import_normals(mesh, mesh_data.get("normals", []))
+        except (RuntimeError, ValueError, TypeError) as exc:
+            print("PE Bridge: 无法设置自定义法线：", exc)
 
         for uv_layer_data in mesh_data.get("uv_layers", []):
             uv_layer = mesh.uv_layers.new(name=uv_layer_data.get("name") or "UVMap")
@@ -1328,7 +1267,7 @@ def import_scene_dict(scene_data):
             obj.parent = parent
         obj.matrix_world = blender_axis_matrix() @ matrix_from_3x4(node.get("world_matrix"))
         created.append(obj)
-        del node, mesh_data, vertex_normals
+        del node, mesh_data
 
     bpy.ops.object.select_all(action="DESELECT")
     for obj in created:
@@ -1602,6 +1541,10 @@ def pe_listener_poll():
 
 
 def ensure_listener_timer():
+    if not addon_prefs().legacy_dh_enabled:
+        if LISTENER_PROCESS is not None:
+            stop_listener_process()
+        return 3.0
     if not listener_is_running():
         start_listener_process()
     if not bpy.app.timers.is_registered(pe_listener_poll):
@@ -1618,6 +1561,12 @@ def pending_import_files():
 
 class PEBlenderBridgePreferences(bpy.types.AddonPreferences):
     bl_idname = __name__
+
+    legacy_dh_enabled: BoolProperty(
+        name="启用旧 DH 互导与监听",
+        description="关闭时仅使用原生静态网格包，不启动 DH 后台监听",
+        default=False,
+    )
 
     bridge_exe: StringProperty(
         name="桥接程序",
@@ -1661,6 +1610,7 @@ class PEBlenderBridgePreferences(bpy.types.AddonPreferences):
 
     def draw(self, context):
         layout = self.layout
+        layout.prop(self, "legacy_dh_enabled")
         layout.prop(self, "bridge_exe")
         layout.prop(self, "dh_dll")
         layout.prop(self, "texture_cache_dir")
@@ -1690,6 +1640,50 @@ class PE_OT_import_json(bpy.types.Operator, ImportHelper):
         created = import_scene_file(self.filepath)
         self.report({"INFO"}, "已导入 %d 个对象" % len(created))
         return {"FINISHED"}
+
+
+class PE_OT_export_penb(bpy.types.Operator, ExportHelper):
+    bl_idname = "pe_bridge.export_penb"
+    bl_label = "导出选中为 PE 网格包"
+    filename_ext = ".penb"
+    filter_glob: StringProperty(default="*.penb", options={"HIDDEN"})
+
+    def execute(self, context):
+        path = Path(self.filepath)
+        staged = None
+        try:
+            depsgraph = context.evaluated_depsgraph_get()
+            nodes = [export_object(obj, depsgraph, geometry_only=True)
+                     for obj in context.selected_objects if obj.type == 'MESH']
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+                staged = Path(handle.name)
+                penb.write_package(handle, nodes)
+            staged.replace(path)
+            self.report({"INFO"}, "已导出 %d 个静态网格" % len(nodes))
+            return {"FINISHED"}
+        except (OSError, ValueError, RuntimeError, OverflowError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
+
+class PE_OT_import_penb(bpy.types.Operator, ImportHelper):
+    bl_idname = "pe_bridge.import_penb"
+    bl_label = "导入 PE 网格包"
+    filename_ext = ".penb"
+    filter_glob: StringProperty(default="*.penb", options={"HIDDEN"})
+
+    def execute(self, context):
+        try:
+            nodes = list(penb.iter_nodes(self.filepath))
+            created = import_scene_dict({"nodes": nodes})
+            self.report({"INFO"}, "已导入 %d 个静态网格" % len(created))
+            return {"FINISHED"}
+        except (OSError, ValueError, RuntimeError, EOFError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
 
 
 class PE_OT_export_to_pe(ExportTaskMixin, bpy.types.Operator):
@@ -1831,16 +1825,25 @@ class PE_PT_bridge_panel(bpy.types.Panel):
             row = box.row()
             row.enabled = EXPORT_JOB.cancellable
             row.operator('pe_bridge.cancel_export', icon='CANCEL')
-        layout.operator('pe_bridge.export_report', icon='TEXT')
-        col = layout.column(align=True)
-        col.enabled = EXPORT_JOB is None
-        op = col.operator("pe_bridge.export_to_pe", text="导出选中到 PE")
-        op.selected_only = True
-        op = col.operator("pe_bridge.export_to_pe", text="导出场景到 PE")
-        op.selected_only = False
-        pending_count = len(pending_import_files())
-        import_text = "导入待处理模型" if pending_count else "从 PE 导入模型"
-        col.operator("pe_bridge.import_from_pe", text=import_text)
+        native = layout.column(align=True)
+        native.enabled = EXPORT_JOB is None
+        native.label(text="原生静态网格测试（无 DH）")
+        native.operator("pe_bridge.export_penb", icon="EXPORT")
+        native.operator("pe_bridge.import_penb", icon="IMPORT")
+        prefs = addon_prefs()
+        layout.prop(prefs, "legacy_dh_enabled")
+        pending_count = 0
+        if prefs.legacy_dh_enabled:
+            layout.operator('pe_bridge.export_report', icon='TEXT')
+            col = layout.column(align=True)
+            col.enabled = EXPORT_JOB is None
+            op = col.operator("pe_bridge.export_to_pe", text="导出选中到 PE（DH）")
+            op.selected_only = True
+            op = col.operator("pe_bridge.export_to_pe", text="导出场景到 PE（DH）")
+            op.selected_only = False
+            pending_count = len(pending_import_files())
+            import_text = "导入待处理模型" if pending_count else "从 PE 导入模型（DH）"
+            col.operator("pe_bridge.import_from_pe", text=import_text)
 
         cache_ui = context.window_manager
         cache_header = layout.row(align=True)
@@ -1856,14 +1859,15 @@ class PE_PT_bridge_panel(bpy.types.Panel):
             cache_box.enabled = EXPORT_JOB is None
             pevc.draw_controls(cache_box, context)
         layout.separator()
-        row = layout.row(align=True)
-        status = "运行中" if listener_is_running() else "启动中/未连接"
-        row.label(text="监听状态：" + status)
-        if pending_count:
-            layout.label(text="待导入模型：%d 个" % pending_count)
+        if prefs.legacy_dh_enabled:
+            status = "运行中" if listener_is_running() else "启动中/未连接"
+            layout.label(text="DH 监听状态：" + status)
+            if pending_count:
+                layout.label(text="待导入模型：%d 个" % pending_count)
         controls = layout.column()
         controls.enabled = EXPORT_JOB is None
-        controls.operator("pe_bridge.start_listener", text="重启监听")
+        if prefs.legacy_dh_enabled:
+            controls.operator("pe_bridge.start_listener", text="重启 DH 监听")
         controls.operator("pe_bridge.clean_texture_cache", text="清理贴图缓存")
 
 
@@ -1873,6 +1877,8 @@ classes = (
     PE_OT_export_report,
     PE_OT_export_json,
     PE_OT_import_json,
+    PE_OT_export_penb,
+    PE_OT_import_penb,
     PE_OT_export_to_pe,
     PE_OT_import_from_pe,
     PE_OT_start_listener,

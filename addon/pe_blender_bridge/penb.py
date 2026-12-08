@@ -1,0 +1,143 @@
+"""PE Native Bridge v1 static mesh file codec (Windows x64, little-endian)."""
+from array import array
+import math
+import os
+import struct
+
+MAGIC = b'PENBRG1\0'
+LIMIT = 100_000_000
+
+
+def _vector(handle, kind, values):
+    values = array(kind, values)
+    if kind == 'f' and not all(map(math.isfinite, values)):
+        raise ValueError('网格包含非有限数据')
+    handle.write(struct.pack('<Q', len(values)))
+    values.tofile(handle)
+
+
+def write_package(handle, nodes):
+    if not 0 < len(nodes) <= 100000:
+        raise ValueError('没有可导出的网格，或网格对象数量超限')
+    handle.write(MAGIC + struct.pack('<II', 1, len(nodes)))
+    for node in nodes:
+        mesh = node['mesh']
+        vertices, faces = mesh['vertices'], mesh['faces']
+        normals = mesh.get('normals', [])
+        layers = mesh.get('uv_layers', [])[:1]
+        if not vertices or not 0 < len(faces) <= LIMIT:
+            raise ValueError(node['name'] + '：没有有效三角面')
+        if normals and len(normals) != 3 * len(faces):
+            raise ValueError('面角法线数量无效')
+        if layers and len(layers[0]['faces']) != len(faces):
+            raise ValueError('UV 面数量无效')
+        # PE stores normals and UV per vertex. Only split actual attribute seams;
+        # never weld distinct source indices, even when their coordinates coincide.
+        remap, points, ns, uvs, indices = {}, [], [], [], []
+        for fi, face in enumerate(faces):
+            if len(face) != 3 or len(set(face)) != 3:
+                raise ValueError('需要索引不重复的三角面')
+            uv_face = layers[0]['faces'][fi] if layers else ()
+            if layers and len(uv_face) != 3:
+                raise ValueError('UV 三角面无效')
+            for ci, vi in enumerate(face):
+                if not 0 <= vi < len(vertices):
+                    raise ValueError('顶点索引超出范围')
+                normal = tuple(normals[3 * fi + ci]) if normals else ()
+                uv = ()
+                if layers:
+                    coords, ui = layers[0]['coords'], uv_face[ci]
+                    if not 0 <= ui < len(coords):
+                        raise ValueError('UV 索引超出范围')
+                    uv = tuple(coords[ui])
+                key = (vi, normal, uv)
+                idx = remap.get(key)
+                if idx is None:
+                    if len(vertices[vi]) != 3 or (normals and len(normal) != 3) or (layers and len(uv) != 2):
+                        raise ValueError('网格向量维数无效')
+                    idx = remap[key] = len(points) // 3
+                    points.extend(vertices[vi]); ns.extend(normal); uvs.extend(uv)
+                indices.append(idx)
+        used = {key[0] for key in remap}
+        for i, vertex in enumerate(vertices):
+            if i not in used:
+                points.extend(vertex)
+                if normals:
+                    ns.extend((0, 0, 1))
+                if layers:
+                    uvs.extend((0, 0))
+        name = node['name'].encode('gb18030', errors='replace')
+        if len(name) > 1024 * 1024 or len(points) // 3 > LIMIT:
+            raise ValueError('网格超限')
+        mat = tuple(node['world_matrix'])
+        if len(mat) != 12 or not all(map(math.isfinite, mat)):
+            raise ValueError('世界矩阵无效')
+        handle.write(struct.pack('<I', len(name)) + name)
+        handle.write(struct.pack('<4i', len(points) // 3, len(layers), 0, len(faces)))
+        handle.write(struct.pack('<16f', *mat[:3], 0, *mat[3:6], 0, *mat[6:9], 0, *mat[9:], 1))
+        for kind, values in (('f', points), ('f', ns), ('f', uvs), ('f', []), ('I', indices)):
+            _vector(handle, kind, values)
+
+
+def iter_nodes(path):
+    with open(path, 'rb') as handle:
+        size = os.fstat(handle.fileno()).st_size
+
+        def read(count):
+            data = handle.read(count)
+            if len(data) != count:
+                raise ValueError('网格包提前结束')
+            return data
+
+        def unpack(fmt):
+            return struct.unpack(fmt, read(struct.calcsize(fmt)))
+
+        def vector(kind, count, optional=False):
+            actual, = unpack('<Q')
+            if actual != count and not (optional and actual == 0):
+                raise ValueError('网格数组尺寸不匹配')
+            if actual > (size - handle.tell()) // 4:
+                raise ValueError('网格包提前结束')
+            values = array(kind)
+            values.fromfile(handle, actual)
+            if kind == 'f' and not all(map(math.isfinite, values)):
+                raise ValueError('网格包含非有限数据')
+            return values
+
+        def rows(values, width):
+            return [tuple(values[i:i+width]) for i in range(0, len(values), width)]
+
+        if read(8) != MAGIC:
+            raise ValueError('不是 PE Native Bridge 网格包')
+        version, count = unpack('<II')
+        if version != 1 or not 0 < count <= 100000:
+            raise ValueError('网格包版本或对象数无效')
+        for _ in range(count):
+            length, = unpack('<I')
+            if length > 1024 * 1024:
+                raise ValueError('对象名过长')
+            name = read(length).decode('gb18030', errors='replace').replace('/', '_').replace('\\', '_')
+            v, paths, comp, f = unpack('<4i')
+            if not (0 < v <= LIMIT and 0 < f <= LIMIT and 0 <= paths <= 8 and 0 <= comp <= 4):
+                raise ValueError('网格包尺寸无效')
+            mat = unpack('<16f')
+            if not all(map(math.isfinite, mat)):
+                raise ValueError('世界矩阵无效')
+            verts = rows(vector('f', v * 3), 3)
+            normals = rows(vector('f', v * 3, optional=True), 3)
+            uv = vector('f', v * paths * 2)
+            vector('f', v * comp)
+            ids = vector('I', f * 3)
+            if max(ids) >= v:
+                raise ValueError('顶点索引超出范围')
+            faces = rows(ids, 3)
+            if any(len(set(face)) != 3 for face in faces):
+                raise ValueError('三角面的索引重复')
+            # v1 test transport supports one UV set on the Blender side.
+            uv0 = [tuple(uv[i * paths * 2:i * paths * 2 + 2]) for i in range(v)] if paths else []
+            mesh = {'vertices': verts, 'faces': faces,
+                    'normals': [normals[i] for i in ids] if normals else [],
+                    'uv_layers': [{'name': 'UVMap', 'coords': uv0, 'faces': faces}] if paths else []}
+            yield {'name': name, 'world_matrix': [mat[i] for i in (0,1,2,4,5,6,8,9,10,12,13,14)], 'mesh': mesh}
+        if handle.read(1):
+            raise ValueError('网格包包含多余数据')

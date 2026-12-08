@@ -1,3 +1,5 @@
+> **1.3.9 原生网格测试版：** 默认使用 `.penb` 文件交换，DH 互导及监听需显式启用。PE 端将本包 `payload/PENativeBridge.plu` 安装到测试用 PE 的 `Plugins` 目录（先关闭测试 PE 并备份旧原型），重启后使用「PE原生互导」菜单。原生模式仅交换静态三角网格、对象名、世界变换、法线及第一套 UV；不传输材质、贴图、完整层级、实例和动画绑定。Blender 5.2 导入不再按面角全量拆点。PEVC 仍是 2.5.11。下面的 1.3.8 说明用于 PEVC 和旧 DH 通道。
+
 # PostEngineer Blender 互导插件 1.3.8
 
 1.3.8 集成 PEVC 2.5.11 测试版：PE 0916 行为图调试窗口播放时可识别运行视图，并记录计时器启动与首帧诊断。模型互导和 PEVC 仍集成在同一个插件里。
@@ -203,3 +205,4 @@ PE SDK 的插件 Description 缓冲区为 64 字节。初版 2.5 的说明字符
 
 修复文件已在本机 PE-win-x64-202608051630-develop 实际启动验证：起始页正常显示、进程响应，PluginManager.Log 记录 loaded ok,PETrimeshProbe。
 Blender 安装包 payload 与安装校验哈希同步更新。重新导出动画无需额外转换。
+
