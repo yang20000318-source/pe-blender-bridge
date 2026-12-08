@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 5),
+    "version": (1, 3, 6),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through DH.dll",
@@ -9,6 +9,7 @@ bl_info = {
 }
 
 import json
+import gc
 import hashlib
 import os
 import shutil
@@ -690,6 +691,7 @@ class ModelExportJob:
             self.steps.close()
             if self.logs: self.logs.close()
             self.temp.cleanup()
+            gc.collect()
         finally:
             if self.listener_stopped:
                 LISTENER_SUPPRESS_UNTIL = time.time()+5
@@ -964,6 +966,7 @@ def export_models_to_pe(objects, progress=None):
         finally:
             suppress_listener_dialogs(5.0)
             start_listener_process()
+            gc.collect()
         return count
 
 
@@ -979,6 +982,7 @@ def export_data_to_pe(data):
     finally:
         suppress_listener_dialogs(5.0)
         start_listener_process()
+        gc.collect()
 
 
 def create_material(data):

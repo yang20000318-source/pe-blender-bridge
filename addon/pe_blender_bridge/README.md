@@ -1,4 +1,6 @@
-# PostEngineer Blender 互导插件 1.3.5
+# PostEngineer Blender 互导插件 1.3.6
+
+1.3.6 修复：PE 模型导入/导出完成后解除本次事件回调，避免旧场景和网格缓存被 PE 长期保留。
 
 这个插件用于 Blender 和 PostEngineer 之间互导模型、层级、坐标、UV、平滑法线、常用 PBR 贴图与 PEVC 顶点动画。
 
