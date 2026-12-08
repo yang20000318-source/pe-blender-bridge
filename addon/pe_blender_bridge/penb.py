@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 """PE Native Bridge v1 static mesh file codec (Windows x64, little-endian)."""
 from array import array
 import math
@@ -17,12 +18,13 @@ def _vector(handle, kind, values):
     values.tofile(handle)
 
 
-def write_package(handle, nodes):
+def write_package_steps(handle, nodes):
     if not 0 < len(nodes) <= 100000:
         raise ValueError('没有可导出的网格，或网格对象数量超限')
     version = 2 if any(n.get('material') for n in nodes) else 1
     handle.write(MAGIC + struct.pack('<II', version, len(nodes)))
-    for node in nodes:
+    for index, node in enumerate(nodes):
+        yield 0.55 + 0.4 * index / len(nodes), "打包模型与材质"
         mesh = node['mesh']
         vertices, faces = mesh['vertices'], mesh['faces']
         normals = mesh.get('normals', [])
@@ -98,84 +100,99 @@ def write_package(handle, nodes):
                     handle.write(struct.pack('<I', len(encoded)) + encoded)
 
 
+def write_package(handle, nodes):
+    for _ in write_package_steps(handle, nodes):
+        pass
+
+
 def iter_nodes(path):
+    with open_nodes(path) as (_, nodes):
+        yield from nodes
+
+
+@contextmanager
+def open_nodes(path):
     with open(path, 'rb') as handle:
-        size = os.fstat(handle.fileno()).st_size
+        yield handle, read_nodes(handle)
 
-        def read(count):
-            data = handle.read(count)
-            if len(data) != count:
-                raise ValueError('网格包提前结束')
-            return data
 
-        def unpack(fmt):
-            return struct.unpack(fmt, read(struct.calcsize(fmt)))
+def read_nodes(handle):
+    size = os.fstat(handle.fileno()).st_size
 
-        def vector(kind, count, optional=False):
-            actual, = unpack('<Q')
-            if actual != count and not (optional and actual == 0):
-                raise ValueError('网格数组尺寸不匹配')
-            if actual > (size - handle.tell()) // 4:
-                raise ValueError('网格包提前结束')
-            values = array(kind)
-            values.fromfile(handle, actual)
-            if kind == 'f' and not all(map(math.isfinite, values)):
-                raise ValueError('网格包含非有限数据')
-            return values
+    def read(count):
+        data = handle.read(count)
+        if len(data) != count:
+            raise ValueError('网格包提前结束')
+        return data
 
-        def rows(values, width):
-            return [tuple(values[i:i+width]) for i in range(0, len(values), width)]
+    def unpack(fmt):
+        return struct.unpack(fmt, read(struct.calcsize(fmt)))
 
-        if read(8) != MAGIC:
-            raise ValueError('不是 PE Native Bridge 网格包')
-        version, count = unpack('<II')
-        if version not in (1, 2) or not 0 < count <= 100000:
-            raise ValueError('网格包版本或对象数无效')
-        for _ in range(count):
-            length, = unpack('<I')
-            if length > 1024 * 1024:
-                raise ValueError('对象名过长')
-            name = read(length).decode('gb18030', errors='replace').replace('/', '_').replace('\\', '_')
-            v, paths, comp, f = unpack('<4i')
-            if not (0 < v <= LIMIT and 0 < f <= LIMIT and 0 <= paths <= 8 and 0 <= comp <= 4):
-                raise ValueError('网格包尺寸无效')
-            mat = unpack('<16f')
-            if not all(map(math.isfinite, mat)):
-                raise ValueError('世界矩阵无效')
-            verts = rows(vector('f', v * 3), 3)
-            normals = rows(vector('f', v * 3, optional=True), 3)
-            uv = vector('f', v * paths * 2)
-            vector('f', v * comp)
-            ids = vector('I', f * 3)
-            if max(ids) >= v:
-                raise ValueError('顶点索引超出范围')
-            faces = rows(ids, 3)
-            if any(len(set(face)) != 3 for face in faces):
-                raise ValueError('三角面的索引重复')
-            # v1 test transport supports one UV set on the Blender side.
-            uv0 = [tuple(uv[i * paths * 2:i * paths * 2 + 2]) for i in range(v)] if paths else []
-            mesh = {'vertices': verts, 'faces': faces,
-                    'normals': [normals[i] for i in ids] if normals else [],
-                    'uv_layers': [{'name': 'UVMap', 'coords': uv0, 'faces': faces}] if paths else []}
-            node = {'name': name, 'world_matrix': [mat[i] for i in (0,1,2,4,5,6,8,9,10,12,13,14)], 'mesh': mesh}
-            if version == 2:
-                present, = unpack('<I')
-                if present not in (0, 1):
-                    raise ValueError('无效的材质标记')
-                if present:
-                    rgba = unpack('<4f')
-                    if not all(0 <= c <= 1 for c in rgba):
-                        raise ValueError('无效的材质颜色')
-                    mat_data = {'rgba': rgba}
-                    for key in ('name', *TEXTURE_KEYS):
-                        length, = unpack('<I')
-                        if length > 32768:
-                            raise ValueError('材质文本过长')
-                        text = read(length).decode('utf-8')
-                        if '\0' in text:
-                            raise ValueError('材质文本无效')
-                        mat_data[key] = text
-                    node['material'] = mat_data
-            yield node
-        if handle.read(1):
-            raise ValueError('网格包包含多余数据')
+    def vector(kind, count, optional=False):
+        actual, = unpack('<Q')
+        if actual != count and not (optional and actual == 0):
+            raise ValueError('网格数组尺寸不匹配')
+        if actual > (size - handle.tell()) // 4:
+            raise ValueError('网格包提前结束')
+        values = array(kind)
+        values.fromfile(handle, actual)
+        if kind == 'f' and not all(map(math.isfinite, values)):
+            raise ValueError('网格包含非有限数据')
+        return values
+
+    def rows(values, width):
+        return [tuple(values[i:i+width]) for i in range(0, len(values), width)]
+
+    if read(8) != MAGIC:
+        raise ValueError('不是 PE Native Bridge 网格包')
+    version, count = unpack('<II')
+    if version not in (1, 2) or not 0 < count <= 100000:
+        raise ValueError('网格包版本或对象数无效')
+    for _ in range(count):
+        length, = unpack('<I')
+        if length > 1024 * 1024:
+            raise ValueError('对象名过长')
+        name = read(length).decode('gb18030', errors='replace').replace('/', '_').replace('\\', '_')
+        v, paths, comp, f = unpack('<4i')
+        if not (0 < v <= LIMIT and 0 < f <= LIMIT and 0 <= paths <= 8 and 0 <= comp <= 4):
+            raise ValueError('网格包尺寸无效')
+        mat = unpack('<16f')
+        if not all(map(math.isfinite, mat)):
+            raise ValueError('世界矩阵无效')
+        verts = rows(vector('f', v * 3), 3)
+        normals = rows(vector('f', v * 3, optional=True), 3)
+        uv = vector('f', v * paths * 2)
+        vector('f', v * comp)
+        ids = vector('I', f * 3)
+        if max(ids) >= v:
+            raise ValueError('顶点索引超出范围')
+        faces = rows(ids, 3)
+        if any(len(set(face)) != 3 for face in faces):
+            raise ValueError('三角面的索引重复')
+        # v1 test transport supports one UV set on the Blender side.
+        uv0 = [tuple(uv[i * paths * 2:i * paths * 2 + 2]) for i in range(v)] if paths else []
+        mesh = {'vertices': verts, 'faces': faces,
+                'normals': [normals[i] for i in ids] if normals else [],
+                'uv_layers': [{'name': 'UVMap', 'coords': uv0, 'faces': faces}] if paths else []}
+        node = {'name': name, 'world_matrix': [mat[i] for i in (0,1,2,4,5,6,8,9,10,12,13,14)], 'mesh': mesh}
+        if version == 2:
+            present, = unpack('<I')
+            if present not in (0, 1):
+                raise ValueError('无效的材质标记')
+            if present:
+                rgba = unpack('<4f')
+                if not all(0 <= c <= 1 for c in rgba):
+                    raise ValueError('无效的材质颜色')
+                mat_data = {'rgba': rgba}
+                for key in ('name', *TEXTURE_KEYS):
+                    length, = unpack('<I')
+                    if length > 32768:
+                        raise ValueError('材质文本过长')
+                    text = read(length).decode('utf-8')
+                    if '\0' in text:
+                        raise ValueError('材质文本无效')
+                    mat_data[key] = text
+                node['material'] = mat_data
+        yield node
+    if handle.read(1):
+        raise ValueError('网格包包含多余数据')

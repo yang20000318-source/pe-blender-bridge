@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 19),
+    "version": (1, 3, 22),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1226,9 +1226,11 @@ def apply_import_normals(mesh, normals):
     mesh.update()
 
 
-def import_scene_dict(scene_data):
+def import_scene_steps(scene_data):
     created = []
-    for node in scene_data.get("nodes", []):
+    nodes = scene_data.get("nodes", [])
+    for index, node in enumerate(nodes):
+        yield 0.5 + 0.48 * index / len(nodes), "建立 Blender 网格和材质"
         mesh_data = node.get("mesh")
         if not mesh_data:
             continue
@@ -1283,6 +1285,18 @@ def import_scene_dict(scene_data):
     if created:
         bpy.context.view_layer.objects.active = created[0]
     return created
+
+
+def drain_native_steps(steps):
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def import_scene_dict(scene_data):
+    return drain_native_steps(import_scene_steps(scene_data))
 
 
 def write_json(path, data):
@@ -1650,7 +1664,7 @@ class PE_OT_import_json(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
-def native_nodes(context, comparison=False):
+def native_node_steps(context, comparison=False):
     depsgraph = context.evaluated_depsgraph_get()
     nodes, materials = [], {}
     session = ModelTextureSession()
@@ -1676,40 +1690,42 @@ def native_nodes(context, comparison=False):
             materials[key] = data
         return materials[key]
 
-    token = _MODEL_TEXTURE_SESSION.set(session)
+    objects = [obj for obj in context.selected_objects if obj.type == 'MESH']
     try:
-        for obj in context.selected_objects:
-            if obj.type != 'MESH':
-                continue
-            node = export_object(obj, depsgraph, geometry_only=True, native_materials=True)
-            slots = node.pop('native_slots')
-            mesh = node['mesh']
-            groups = {}
-            for index, slot_id in enumerate(mesh['material_ids']):
-                groups.setdefault(slot_id if 0 < slot_id <= len(slots) else 0, []).append(index)
-            if len(groups) <= 1:
-                slot_id = next(iter(groups), 0)
-                node['material'] = material_data(slots[slot_id - 1]) if slot_id else None
-                nodes.append(node)
-                continue
-            for slot_id, indices in groups.items():
-                lookup, vertices, faces = {}, [], []
-                for fi in indices:
-                    face = []
-                    for vi in mesh['faces'][fi]:
-                        if vi not in lookup:
-                            lookup[vi] = len(vertices)
-                            vertices.append(mesh['vertices'][vi])
-                        face.append(lookup[vi])
-                    faces.append(face)
-                uv = mesh['uv_layers'][:1]
-                nodes.append(dict(node, name=node['name'] + '_Mat%02d' % slot_id,
-                                  material=material_data(slots[slot_id - 1]) if slot_id else None,
-                                  mesh={'vertices': vertices, 'faces': faces,
-                                        'normals': [n for i in indices for n in mesh['normals'][3*i:3*i+3]],
-                                        'uv_layers': [dict(uv[0], faces=[uv[0]['faces'][i] for i in indices])] if uv else []}))
+        for index, obj in enumerate(objects):
+            yield 0.05 + 0.49 * index / len(objects), "读取 Blender 网格和材质"
+            token = _MODEL_TEXTURE_SESSION.set(session)
+            try:
+                node = export_object(obj, depsgraph, geometry_only=True, native_materials=True)
+                slots = node.pop('native_slots')
+                mesh = node['mesh']
+                groups = {}
+                for index, slot_id in enumerate(mesh['material_ids']):
+                    groups.setdefault(slot_id if 0 < slot_id <= len(slots) else 0, []).append(index)
+                if len(groups) <= 1:
+                    slot_id = next(iter(groups), 0)
+                    node['material'] = material_data(slots[slot_id - 1]) if slot_id else None
+                    nodes.append(node)
+                    continue
+                for slot_id, indices in groups.items():
+                    lookup, vertices, faces = {}, [], []
+                    for fi in indices:
+                        face = []
+                        for vi in mesh['faces'][fi]:
+                            if vi not in lookup:
+                                lookup[vi] = len(vertices)
+                                vertices.append(mesh['vertices'][vi])
+                            face.append(lookup[vi])
+                        faces.append(face)
+                    uv = mesh['uv_layers'][:1]
+                    nodes.append(dict(node, name=node['name'] + '_Mat%02d' % slot_id,
+                                      material=material_data(slots[slot_id - 1]) if slot_id else None,
+                                      mesh={'vertices': vertices, 'faces': faces,
+                                            'normals': [n for i in indices for n in mesh['normals'][3*i:3*i+3]],
+                                            'uv_layers': [dict(uv[0], faces=[uv[0]['faces'][i] for i in indices])] if uv else []}))
+            finally:
+                _MODEL_TEXTURE_SESSION.reset(token)
     finally:
-        _MODEL_TEXTURE_SESSION.reset(token)
         session.clear()
     if comparison:
         if not nodes or any(not node['material'] or not all(node['material'].get(k) for k in (
@@ -1726,17 +1742,89 @@ def native_nodes(context, comparison=False):
     return nodes
 
 
+def native_nodes(context, comparison=False):
+    return drain_native_steps(native_node_steps(context, comparison))
+
+
+NATIVE_PROGRESS = None
+
+
+class NativeProgressMixin:
+    def execute(self, context):
+        if NATIVE_PROGRESS is not None or EXPORT_JOB is not None:
+            self.report({'WARNING'}, '请等待当前互导结束')
+            return {'CANCELLED'}
+        return drain_native_steps(self.work(context))
+
+    def invoke(self, context, event):
+        global NATIVE_PROGRESS
+        if NATIVE_PROGRESS is not None or EXPORT_JOB is not None:
+            self.report({'WARNING'}, '请等待当前互导结束')
+            return {'CANCELLED'}
+        if not context.window or bpy.app.background:
+            return self.execute(context)
+        self._steps = self.work(context)
+        self._timer = context.window_manager.event_timer_add(.04, window=context.window)
+        NATIVE_PROGRESS = (0.0, '准备互导')
+        context.window_manager.progress_begin(0, 100)
+        context.window_manager.modal_handler_add(self)
+        self.redraw(context)
+        return {'RUNNING_MODAL'}
+
+    @staticmethod
+    def redraw(context):
+        for window in context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+
+    def finish_progress(self, context):
+        global NATIVE_PROGRESS
+        try:
+            self._steps.close()
+        finally:
+            context.window_manager.event_timer_remove(self._timer)
+            context.window_manager.progress_end()
+            NATIVE_PROGRESS = None
+            self.redraw(context)
+
+    def modal(self, context, event):
+        global NATIVE_PROGRESS
+        if event.type != 'TIMER':
+            # Avoid scene edits while the transfer is in progress.
+            return {'RUNNING_MODAL'}
+        try:
+            now = time.monotonic()
+            if now < self._next_step_at:
+                return {'RUNNING_MODAL'}
+            self._next_step_at = now + 0.03
+            NATIVE_PROGRESS = next(self._steps)
+            context.window_manager.progress_update(100 * NATIVE_PROGRESS[0])
+            self.redraw(context)
+        except StopIteration as done:
+            self.finish_progress(context)
+            return done.value
+        except Exception as exc:
+            self.finish_progress(context)
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'RUNNING_MODAL'}
+
+    def cancel(self, context):
+        self.finish_progress(context)
+
+
 NATIVE_RECEIVER_CLASS = "PENativeBridgeConfirmReceiver_2"
 
 
-class PE_OT_send_native(bpy.types.Operator):
+class PE_OT_send_native(NativeProgressMixin, bpy.types.Operator):
     bl_idname = 'pe_bridge.send_native'
     bl_label = '导出选中到 PE'
     bl_description = '发送到 PE 原生桥接，在 PE 确认后才导入'
 
     comparison: BoolProperty(name='材质对照', default=False, options={'SKIP_SAVE'})
 
-    def execute(self, context):
+    def work(self, context):
         path = None
         keep = False
         try:
@@ -1755,10 +1843,11 @@ class PE_OT_send_native(bpy.types.Operator):
                 raise RuntimeError('检测到多个 PE 原生桥接窗口，请只保留一个目标 PE。')
             class CopyData(ctypes.Structure):
                 _fields_ = [('id', ctypes.c_size_t), ('size', W.DWORD), ('data', ctypes.c_void_p)]
-            node_data = native_nodes(context, comparison=self.comparison)
+            node_data = yield from native_node_steps(context, comparison=self.comparison)
             path = Path(tempfile.gettempdir()) / ('PENativeOffer_' + uuid.uuid4().hex + '.penb')
             with path.open('xb') as handle:
-                penb.write_package(handle, node_data)
+                yield from penb.write_package_steps(handle, node_data)
+            yield 0.97, '发送到 PE，等待接收确认'
             text = ctypes.create_unicode_buffer(str(path))
             message = CopyData(0x50454E32, ctypes.sizeof(text), ctypes.addressof(text))
             result = ctypes.c_size_t()
@@ -1773,6 +1862,7 @@ class PE_OT_send_native(bpy.types.Operator):
             if result.value != 1:
                 raise RuntimeError('PE 没有接受网格包，请检查两边临时目录是否一致。')
             keep = True
+            yield 1.0, '已送达 PE，请在 PE 确认导入'
             self.report({'INFO'}, '已发送到 PE，请在 PE 窗口确认是否导入')
             return {'FINISHED'}
         except (OSError, ValueError, RuntimeError, OverflowError) as exc:
@@ -1783,15 +1873,25 @@ class PE_OT_send_native(bpy.types.Operator):
                 path.unlink(missing_ok=True)
 
 
-def import_native_package(path):
-    nodes = list(penb.iter_nodes(path))
+def import_native_steps(path):
+    nodes = []
+    with penb.open_nodes(path) as (handle, iterator):
+        size = os.fstat(handle.fileno()).st_size
+        yield 0.02, '读取并校验接收队列'
+        for node in iterator:
+            nodes.append(node)
+            yield 0.02 + 0.46 * handle.tell() / size, '读取并校验接收队列' 
     for node in nodes:
         if node.get('material'):
             raw = node['material']
             node['material'] = dict(name=raw['name'], diffuse=argb_from_rgba(raw['rgba']), native_pack=True,
                                     opacity=raw['rgba'][3],
                                     **{key: {'filename': raw[key]} for key in penb.TEXTURE_KEYS if raw.get(key)})
-    return import_scene_dict({"nodes": nodes})
+    return (yield from import_scene_steps({"nodes": nodes}))
+
+
+def import_native_package(path):
+    return drain_native_steps(import_native_steps(path))
 
 
 def native_inbox_files():
@@ -1811,20 +1911,20 @@ def native_inbox_files():
     return [path for _, path in sorted(files)]
 
 
-class PE_OT_receive_native(bpy.types.Operator):
+class PE_OT_receive_native(NativeProgressMixin, bpy.types.Operator):
     bl_idname = 'pe_bridge.receive_native'
     bl_label = '接收 PE 模型'
     bl_description = '导入 PE 端发送的下一份网格包，不会启动旧 DH 监听'
     bl_options = {'REGISTER', 'UNDO'}
 
-    def execute(self, context):
+    def work(self, context):
         files = native_inbox_files()
         if not files:
-            self.report({'WARNING'}, '没有待接收的模型。请在 PE 选中节点，再点「发送选中到 Blender」。')
+            self.report({'WARNING'}, '没有待接收的模型。请在 PE 选中节点，再点「导出到 Blender」。')
             return {'CANCELLED'}
         path = files[0]
         try:
-            created = import_native_package(path)
+            created = yield from import_native_steps(path)
         except (OSError, ValueError, RuntimeError, EOFError) as exc:
             self.report({'ERROR'}, f'{path.name} 导入失败：{exc}；原包保留')
             return {'CANCELLED'}
@@ -1833,6 +1933,7 @@ class PE_OT_receive_native(bpy.types.Operator):
         except OSError as exc:
             self.report({'WARNING'}, f'模型已导入，但未能删除接收队列文件：{exc}')
             return {'FINISHED'}
+        yield 1.0, '接收完成'
         self.report({'INFO'}, '已从 PE 接收 %d 个网格' % len(created))
         return {'FINISHED'}
 
@@ -1976,9 +2077,18 @@ class PE_PT_bridge_panel(bpy.types.Panel):
             row = box.row()
             row.enabled = EXPORT_JOB.cancellable
             row.operator('pe_bridge.cancel_export', icon='CANCEL')
+        if NATIVE_PROGRESS is not None:
+            fraction, label = NATIVE_PROGRESS
+            box = layout.box()
+            box.label(text=label)
+            if 'progress' in bpy.types.UILayout.bl_rna.functions:
+                box.progress(factor=fraction, type='BAR', text=f'{fraction:.0%}')
+            else:
+                box.label(text=f'{fraction:.0%}')
         native = layout.column(align=True)
-        native.enabled = EXPORT_JOB is None
-        native.label(text="原生静态网格测试（无 DH）")
+        native.enabled = EXPORT_JOB is None and NATIVE_PROGRESS is None
+        native.operator_context = 'INVOKE_DEFAULT'
+        native.label(text="PE 原生互导")
         native.operator("pe_bridge.send_native", icon="EXPORT").comparison = False
         native.operator("pe_bridge.send_native", text="发送材质 A/B 对照（仅测试场景）").comparison = True
         native.operator("pe_bridge.receive_native", icon="IMPORT")
@@ -2057,7 +2167,7 @@ def register():
 
 
 def unregister():
-    if EXPORT_JOB is not None:
+    if EXPORT_JOB is not None or NATIVE_PROGRESS is not None:
         raise RuntimeError('请先等待当前导出结束，或取消后再禁用插件')
     if bpy.app.timers.is_registered(ensure_listener_timer):
         bpy.app.timers.unregister(ensure_listener_timer)
