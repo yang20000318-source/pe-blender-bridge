@@ -1,10 +1,23 @@
-# PEVC 2.4 全部调用函数
+# PEVC 2.5 全部调用函数
 
 适用文件：互导插件 `payload/PETrimeshProbe.plu`。
 
-SHA-256：`a7dabf282324d7d6625c7813c6fde21c793e50083e4ddad0a3efa5f9b4cf43ca`。
+SHA-256：`633b60946bbd3b484df656a3fbdb5810cc4ea9da0cc214be1dc129242862e8dd`。
 
-本文列出对应源码通过 `AddCmd` 注册的全部 24 个正式函数。另保留 `PEVC\\_PlayBatch` 作为旧脚本兼容别名，正常使用请写 `PEVC_PlayBatch`。
+本文列出对应源码通过 `AddCmd` 注册的全部 27 个正式函数。另保留 `PEVC\\_PlayBatch` 作为旧脚本兼容别名，正常使用请写 `PEVC_PlayBatch`。
+
+## 二进制与缓存优化新增调用
+
+以下调用适用于新二进制 `.pevc` 和旧文本 `.pevc`，原有播放函数不变。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_PrepareProfile", "run");
+pluginCall("PETrimeshProbe", "PEVC_PrepareAllProfiles", 0);
+pluginCall("PETrimeshProbe", "PEVC_ClearReadCache", 0);
+```
+
+`PrepareProfile` 预读一个已保存配置的缓存；`PrepareAllProfiles` 预读全部配置。它们只准备数据，不绑定或播放，可放在项目初始化阶段。内存缓存预算约 512 MiB，全部配置超过预算时较早的数据可能被淘汰。
+`ClearReadCache` 清空保留的读取缓存，不删除磁盘文件，不中断当前动画。新 `.pevc` 无需 `.pevcbin`；旧文本文件仍可能生成加速副本。
 
 ## 先看这里
 

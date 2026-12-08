@@ -1,10 +1,10 @@
-# PostEngineer Blender 互导插件 1.3.4
+# PostEngineer Blender 互导插件 1.3.5
 
 这个插件用于 Blender 和 PostEngineer 之间互导模型、层级、坐标、UV、平滑法线、常用 PBR 贴图与 PEVC 顶点动画。
 
-1.3.4 更新：集成轴锁定版 PETrimeshProbe，继续修复不同动画缓存切换时的局部网格方向处理。完整 Blender 互导插件继续包含 PEVC 折叠面板、自定义 `.pevcbatch` 名称、中文菜单与多 TriMesh 绑定。
+1.3.5 更新：集成 PETrimeshProbe 2.5，直接导出二进制 `.pevc`，不再生成文本缓存或额外 `.pevcbin`。保留首次读取、内存复用和命名动画预热优化。模型互导与动画仍在同一插件中。
 
-1.3.0 集成 PEVC 导出器与 PEVC 2.4 安装功能。单模型选择文件位置，多模型选择输出目录；移除旧“导出选中动画到 PE”入口。无需再启用独立 PE Vertex Cache Exporter。
+PEVC 只保留“导出 PEVC…”一个入口，选中一个或多个网格均可导出。文件窗口底部的标准文件名栏用于命名 `.pevcbatch` 动画清单。PEVC 面板默认折叠，旧工程的展开状态不会影响新版本。缓存文件名以清单名开头，不同清单的动画不会覆盖同名模型缓存。
 
 1.2.9 静态模型导出时，同一张图片只缓存一次，共享材质只解析一次。复用结果仅限本次导出，下一次导出会重新检查和处理；取消或失败后清理本次记录。
 
@@ -27,9 +27,10 @@
 ## 动画导出逻辑
 
 先用模型互导将绑定参考帧的静态模型送入 PE，然后导出 PEVC 顶点动画。
-在 PE Bridge 的“PEVC 动画缓存”区域，单模型点击“导出 PEVC 文件…”选择文件名和位置；
-多模型点击“批量导出 PEVC（选择文件夹）…”选择输出文件夹，并在导出选项中填写批量清单文件名，生成每个模型的 `.pevc` 和自定义名称的 `.pevcbatch`。
-只有一个模型也可以使用批量导出，以便在 PE 动画配置中选择清单。
+展开 PE Bridge 的“PEVC 动画缓存”，点击“导出 PEVC…”。选择目录，在窗口底部文件名栏输入例如 `walking.pevcbatch`，然后导出。
+无论选中一个还是多个网格，都会生成一份动画清单和各网格对应的二进制 `.pevc`；PE 动画配置中选择清单。
+例如 `walking.pevcbatch` 引用 `walking_人物.pevc`，`run.pevcbatch` 引用 `run_人物.pevc`。再次导出相同清单会更新相应缓存。
+`.pevcbatch` 是小型文本索引，仍需与 `.pevc` 一起保留；贴图文件夹存在时也需一起移动。新 `.pevc` 是完整动画数据，无需 `.pevcbin`。新二进制文件需要 PETrimeshProbe 2.5；PE 2.5 同时兼容旧文本缓存与旧二进制副本。
 
 推荐局部空间、导出第一帧、启用轴转换。静态模型姿态应与绑定参考帧对应，名称保持一致，动画过程中顶点数量和三角面拓扑必须不变。
 
@@ -38,18 +39,18 @@
 - `__init__.py`：Blender 插件主体，散装开发文件名为 `pe_blender_bridge_addon.py`。
 - `PEBlenderBridge_v5.exe`：当前稳定桥接程序，负责调用 `DH.dll` 与 PostEngineer 通信。这里的 `v5` 是桥接程序内部文件名，不是插件版本号。
 - `DH.dll`：PostEngineer/3ds Max 互导同系的数据与通信库。插件包内已带一份，通常不需要手动设置 3ds Max 里的 DLL 路径。
-- `pevc.py`：集成的 PEVCACHE 3 导出与安装功能。
-- `payload/PETrimeshProbe.plu`：PEVC 2.4 动画插件。
+- `pevc.py`：集成的二进制 PEVC 导出与安装功能。
+- `payload/PETrimeshProbe.plu`：PEVC 2.5 动画插件，包含二进制读取与缓存优化。
 - `README.md`：本使用教程。
 
 ## 安装方式
 
-本机 Blender 4.3 和 5.2 已同步更新，保存工作并重启 Blender 后生效。
-在偏好设置中启用 `PostEngineer Bridge`，确认版本为 `1.3.4`。
-独立的 `PE Vertex Cache Exporter` 可以取消勾选；集成版不依赖它。
+1. 保存工作，在 Blender 偏好设置中通过“从磁盘安装/安装…”选择 `PE_Blender_Bridge_1.3.5.zip`，更新完整互导插件，然后重启 Blender，确认版本 `1.3.5`。
+2. 展开“PEVC 动画缓存”，点击“安装动画插件到 PE…”，选择 PE 安装根目录或 Plugins。包内安装源已更新为 PETrimeshProbe 2.5。
+3. 重启 PE。若插件文件被占用，关闭 PE 后再安装。
 
-手动部署时需复制完整插件文件及依赖，将开发主体 `pe_blender_bridge_addon.py` 命名为 `__init__.py`；
-`pevc.py` 和 `payload` 必须与主体放在同一个插件文件夹中。
+也可将单独提供的 `PETrimeshProbe_2.5.plu` 改名为 `PETrimeshProbe.plu`，备份并替换 PE/Plugins 中原文件。不要同时加载两份。
+旧脚本函数名和动画配置调用方式不变；旧文本 `.pevc` 仍可读取。无需安装独立动画导出插件。
 
 ## 偏好设置
 
@@ -73,9 +74,8 @@
 
 - `导出选中到 PE`：导出当前选中的网格物体。
 - `导出场景到 PE`：导出当前场景里的网格物体。
-- `导出 PEVC 文件…`：单模型选择 `.pevc` 文件名和保存位置。
-- `PEVC 动画缓存`：点击标题左侧三角形可展开或折叠。
-- `批量导出 PEVC（选择文件夹）…`：选定目录后生成缓存及批量清单；可自行填写清单文件名，例如 `run.pevcbatch`。
+- `PEVC 动画缓存`：默认折叠，点击标题左侧三角形可展开或折叠。
+- `导出 PEVC…`：导出所选网格，底部输入清单文件名，例如 `run.pevcbatch`。
 - `安装动画插件到 PE…`：选择 PE 根目录；实际尝试替换文件，不按进程名拦截。覆盖前备份，文件被占用时保留旧版并提示。
 - `从 PE 导入模型`：主动向 PE 请求模型数据。
 - `重启监听`：监听异常时手动重启。
@@ -115,8 +115,8 @@
 
 1. 先将参考帧静态模型互导至 PE。
 2. 选中带动画的网格，设置时间轴起止帧。
-3. 在 PE Bridge 中选择单文件导出或批量导出，选择保存位置。
-4. 使用批量清单时，按上面的 PE 动画配置步骤绑定播放。
+3. 展开 PEVC 面板，点击“导出 PEVC…”，选择保存位置并在底部命名清单。
+4. 在 PE 动画配置中选择导出的 `.pevcbatch`，按上面步骤绑定播放。
 
 ## PE 到 Blender
 
@@ -185,6 +185,16 @@ pluginCall("PETrimeshProbe", "PEVC_DiagnoseScene", 0);
 
 1.3.3：修复配置窗口自动关闭，以及不同动画缓存切换时局部网格方向错误。
 
+1.3.5：直接输出二进制 .pevc；统一导出入口、默认折叠、标准底部命名栏，集成 PE 2.5。
+
 1.3.4：集成轴锁定版 PETrimeshProbe；PEVC 仍作为完整 Blender 互导插件内的可折叠功能。
 
 
+
+
+## 2026-10-22 启动闪退修复
+
+PE SDK 的插件 Description 缓冲区为 64 字节。初版 2.5 的说明字符串含终止符共 65 字节，SDK 内部 strcpy_s 触发无效参数终止，导致 PE 加载插件时闪退。现已缩短说明并加入编译期长度检查，二进制格式和脚本接口不变。
+
+修复文件已在本机 PE-win-x64-202608051630-develop 实际启动验证：起始页正常显示、进程响应，PluginManager.Log 记录 loaded ok,PETrimeshProbe。
+Blender 安装包 payload 与安装校验哈希同步更新。重新导出动画无需额外转换。
