@@ -1,3 +1,5 @@
+> **1.3.25 test:** PE export combines compatible parts from the same owner without changing transforms or welding vertices. Native Blender import uses explicit texture slots. Cold-start texture behavior still needs a live PE test.
+
 > **Blender 1.3.24:** Restore streaming legacy DH import without changing native transfer progress. The bundled PE plugin remains 1.3.22.
 
 > **Blender 1.3.23 hotfix:** Initialize timer state before the first transfer progress tick. The bundled PE plugin is unchanged (1.3.22).

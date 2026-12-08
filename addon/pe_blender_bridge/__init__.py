@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 24),
+    "version": (1, 3, 25),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1105,21 +1105,25 @@ def create_material(data):
         return tex_node
 
     base_texture = data.get("diffuse_texture")
-    if not base_texture:
+    # Native package slots are authoritative; only DH uses filename inference.
+    native = data.get("native_pack")
+    if not native and not base_texture:
         for key in ("ao_texture", "emission_texture", "specular_texture", "alpha_texture", "bump_texture", "orm_texture"):
             if data.get(key):
                 base_texture = data.get(key)
                 break
-    if base_texture and not texture_matches(base_texture, ("BaseColor", "Diffuse", "Albedo")):
+    if not native and base_texture and not texture_matches(base_texture, ("BaseColor", "Diffuse", "Albedo")):
         found_base = sibling_texture(base_texture, ("BaseColor", "Diffuse", "Albedo"))
         if found_base:
             base_texture = found_base
 
-    normal_texture = data.get("bump_texture") or sibling_texture(base_texture, ("Normal",))
+    normal_texture = data.get("bump_texture")
+    if not native and not normal_texture:
+        normal_texture = sibling_texture(base_texture, ("Normal",))
     orm_texture = data.get("orm_texture")
-    if not orm_texture and texture_matches(data.get("ao_texture"), ("OcclusionRoughnessMetallic", "RoughnessMetallic", "ORM")):
+    if not native and not orm_texture and texture_matches(data.get("ao_texture"), ("OcclusionRoughnessMetallic", "RoughnessMetallic", "ORM")):
         orm_texture = data.get("ao_texture")
-    if not orm_texture:
+    if not native and not orm_texture:
         orm_texture = sibling_texture(base_texture, ("OcclusionRoughnessMetallic", "RoughnessMetallic", "ORM"))
 
     if bsdf:
