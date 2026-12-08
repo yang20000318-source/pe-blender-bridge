@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 1),
+    "version": (1, 3, 2),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through DH.dll",
@@ -1838,9 +1838,19 @@ class PE_PT_bridge_panel(bpy.types.Panel):
         import_text = "导入待处理模型" if pending_count else "从 PE 导入模型"
         col.operator("pe_bridge.import_from_pe", text=import_text)
 
-        cache_box = layout.box()
-        cache_box.enabled = EXPORT_JOB is None
-        pevc.draw_controls(cache_box, context)
+        scene = context.scene
+        cache_header = layout.row(align=True)
+        cache_header.prop(
+            scene,
+            "pevc_show_cache",
+            text="PEVC 动画缓存",
+            emboss=False,
+            icon="TRIA_DOWN" if scene.pevc_show_cache else "TRIA_RIGHT",
+        )
+        if scene.pevc_show_cache:
+            cache_box = layout.box()
+            cache_box.enabled = EXPORT_JOB is None
+            pevc.draw_controls(cache_box, context)
         layout.separator()
         row = layout.row(align=True)
         status = "运行中" if listener_is_running() else "启动中/未连接"
@@ -1871,6 +1881,11 @@ classes = (
 
 
 def register():
+    bpy.types.Scene.pevc_show_cache = bpy.props.BoolProperty(
+        name="PEVC 动画缓存",
+        description="展开或折叠 PEVC 动画缓存设置",
+        default=True,
+    )
     for cls in classes:
         bpy.utils.register_class(cls)
     pevc.register()
@@ -1889,6 +1904,7 @@ def unregister():
     pevc.unregister()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
+    del bpy.types.Scene.pevc_show_cache
 
 
 if __name__ == "__main__":

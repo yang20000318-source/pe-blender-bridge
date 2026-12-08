@@ -1,0 +1,1911 @@
+bl_info = {
+    "name": "PostEngineer Bridge",
+    "author": "YY",
+    "version": (1, 3, 2),
+    "blender": (3, 3, 0),
+    "location": "View3D > Sidebar > PE Bridge",
+    "description": "Exchange mesh scene data between Blender and PostEngineer through DH.dll",
+    "category": "Import-Export",
+}
+
+import json
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import math
+from contextvars import ContextVar
+import itertools
+import textwrap
+import importlib
+import sys
+from pathlib import Path
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper, ImportHelper
+from mathutils import Matrix
+
+
+_pevc_spec = importlib.util.spec_from_file_location(__name__ + ".pevc", Path(__file__).with_name("pevc.py"))
+pevc = importlib.util.module_from_spec(_pevc_spec)
+_pevc_spec.loader.exec_module(pevc)
+pevc.ADDON_ID = __name__
+
+DEFAULT_DH_DLL = ""
+DEFAULT_TEXTURE_CACHE_DIR = str(Path(tempfile.gettempdir()) / "pe_blender_texture_cache")
+DEFAULT_VERTEX_CACHE_DIR = r"D:\ruanjian\平台\PE-win-x64-202608051630-develop\Data"
+LISTENER_PROCESS = None
+LISTENER_DIR = None
+LISTENER_SEEN = set()
+LISTENER_LAST_ERROR = ""
+LISTENER_STARTED_AT = 0.0
+LISTENER_SUPPRESS_UNTIL = 0.0
+IMPORT_DIALOG_ACTIVE = False
+
+
+def addon_prefs():
+    return bpy.context.preferences.addons[__name__].preferences
+
+
+def default_bridge_exe():
+    for name in ("PEBlenderBridge_v5.exe", "PEBlenderBridge_v4.exe", "PEBlenderBridge_v3.exe", "PEBlenderBridge_v2.exe"):
+        bridge = Path(__file__).with_name(name)
+        if bridge.exists():
+            return str(bridge)
+    return str(Path(__file__).with_name("PEBlenderBridge.exe"))
+
+
+def candidate_dh_paths():
+    candidates = [
+        Path(__file__).with_name("DH.dll"),
+        Path(default_bridge_exe()).with_name("DH.dll"),
+        Path(r"D:\ruanjian\平台\PE-win-x64-202606231023\DH.dll"),
+        Path(r"D:\ruanjian\平台\PE-win-x64-202606231023\Plugins\DH.dll"),
+        Path(r"D:\ruanjian\3ds Max 2023\DH.dll"),
+    ]
+
+    for parent in (Path(r"D:\ruanjian"), Path(r"C:\Program Files"), Path(r"C:\Program Files (x86)")):
+        if not parent.exists():
+            continue
+        try:
+            for child in parent.iterdir():
+                if not child.is_dir():
+                    continue
+                name = child.name.lower()
+                if "pe-win-x64" in name or "postengineer" in name:
+                    candidates.append(child / "DH.dll")
+                    candidates.append(child / "Plugins" / "DH.dll")
+        except OSError:
+            pass
+
+    unique = []
+    seen = set()
+    for path in candidates:
+        text = str(path)
+        key = text.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(text)
+    return unique
+
+
+def resolve_dh_dll():
+    try:
+        prefs = addon_prefs()
+        pref = prefs.dh_dll.strip() if prefs.dh_dll else ""
+    except Exception:
+        pref = ""
+
+    if pref:
+        path = bpy.path.abspath(pref)
+        if os.path.exists(path):
+            return path
+
+    for candidate in candidate_dh_paths():
+        if os.path.exists(candidate):
+            return candidate
+
+    return bpy.path.abspath(pref) if pref else ""
+
+
+def texture_cache_dir():
+    try:
+        prefs = addon_prefs()
+        value = prefs.texture_cache_dir.strip() if prefs.texture_cache_dir else ""
+    except Exception:
+        value = ""
+    path = Path(bpy.path.abspath(value)) if value else Path(DEFAULT_TEXTURE_CACHE_DIR)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def safe_filename(name):
+    keep = []
+    for char in name:
+        if char.isalnum() or char in ("-", "_", ".", " "):
+            keep.append(char)
+        else:
+            keep.append("_")
+    result = "".join(keep).strip(" .")
+    return result or "texture"
+
+
+def stable_cache_path(directory, filename, key):
+    filename = safe_filename(filename)
+    stem = Path(filename).stem or "texture"
+    suffix = Path(filename).suffix or ".png"
+    digest = hashlib.sha1(key.encode("utf-8", "ignore")).hexdigest()[:10]
+    return directory / ("%s_%s%s" % (stem, digest, suffix))
+
+
+def should_refresh_cache(source, target):
+    if not target.exists():
+        return True
+    try:
+        source_stat = os.stat(source)
+        target_stat = target.stat()
+        return source_stat.st_size != target_stat.st_size or source_stat.st_mtime > target_stat.st_mtime + 1.0
+    except OSError:
+        return True
+
+
+def path_is_inside(path, directory):
+    try:
+        return os.path.commonpath([os.path.abspath(path), os.path.abspath(str(directory))]) == os.path.abspath(str(directory))
+    except ValueError:
+        return False
+
+
+_MODEL_TEXTURE_SESSION = ContextVar('pe_model_texture_session', default=None)
+
+
+class ModelTextureSession:
+    """Successful results live only for this scene writer's lifetime."""
+    def __init__(self):
+        self.images = {}
+        self.materials = {}
+
+    def material(self, material):
+        key = material.as_pointer() if material is not None else 0
+        if key not in self.materials:
+            token = _MODEL_TEXTURE_SESSION.set(self)
+            try:
+                self.materials[key] = export_material(material)
+            finally:
+                _MODEL_TEXTURE_SESSION.reset(token)
+        return self.materials[key]
+
+    def clear(self):
+        self.images.clear()
+        self.materials.clear()
+
+
+def cache_image_file(image):
+    session = _MODEL_TEXTURE_SESSION.get()
+    if session is None or image is None:
+        return cache_image_file_uncached(image)
+    # Image datablock identity distinguishes separate packed/generated contents.
+    key = image.as_pointer()
+    if key not in session.images:
+        session.images[key] = cache_image_file_uncached(image)
+    return session.images[key]
+
+
+def cache_image_file_uncached(image):
+    if image is None:
+        return ""
+
+    cache_dir = texture_cache_dir()
+    source = bpy.path.abspath(image.filepath) if image.filepath else ""
+    if source and os.path.exists(source):
+        source_abs = os.path.abspath(source)
+        if path_is_inside(source_abs, cache_dir):
+            return source_abs
+        target = stable_cache_path(cache_dir, Path(source_abs).name, source_abs)
+        if should_refresh_cache(source_abs, target):
+            shutil.copy2(source, target)
+        return str(target)
+
+    # Packed/generated images have no reliable source path. Save a PNG copy.
+    filename = safe_filename(image.name) + ".png"
+    target = stable_cache_path(cache_dir, filename, "generated:" + image.name)
+    old_filepath = image.filepath_raw
+    old_format = image.file_format
+    try:
+        image.filepath_raw = str(target)
+        image.file_format = "PNG"
+        image.save()
+        return str(target)
+    finally:
+        image.filepath_raw = old_filepath
+        image.file_format = old_format
+
+
+def file_hash(path):
+    digest = hashlib.sha1()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def clean_texture_cache_duplicates():
+    cache_dir = texture_cache_dir()
+    image_exts = {".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".bmp", ".webp", ".exr"}
+    seen = {}
+    removed_count = 0
+    removed_bytes = 0
+    for path in sorted(cache_dir.iterdir(), key=lambda item: (item.stat().st_mtime, item.name)):
+        if not path.is_file() or path.suffix.lower() not in image_exts:
+            continue
+        try:
+            key = (path.stat().st_size, file_hash(path))
+        except OSError:
+            continue
+        if key not in seen:
+            seen[key] = path
+            continue
+        try:
+            size = path.stat().st_size
+            path.unlink()
+            removed_count += 1
+            removed_bytes += size
+        except OSError:
+            pass
+    return removed_count, removed_bytes
+
+
+def pe_axis_matrix():
+    return Matrix.Rotation(math.radians(-90.0), 4, "X")
+
+
+def blender_axis_matrix():
+    return Matrix.Rotation(math.radians(90.0), 4, "X")
+
+
+def matrix_to_3x4(matrix):
+    return [
+        matrix[0][0], matrix[1][0], matrix[2][0],
+        matrix[0][1], matrix[1][1], matrix[2][1],
+        matrix[0][2], matrix[1][2], matrix[2][2],
+        matrix[0][3], matrix[1][3], matrix[2][3],
+    ]
+
+
+def matrix_from_3x4(values):
+    if not values or len(values) < 12:
+        return Matrix.Identity(4)
+    return Matrix((
+        (values[0], values[3], values[6], values[9]),
+        (values[1], values[4], values[7], values[10]),
+        (values[2], values[5], values[8], values[11]),
+        (0.0, 0.0, 0.0, 1.0),
+    ))
+
+
+def argb_from_rgba(rgba):
+    r = max(0, min(255, int(round(rgba[0] * 255))))
+    g = max(0, min(255, int(round(rgba[1] * 255))))
+    b = max(0, min(255, int(round(rgba[2] * 255))))
+    a = max(0, min(255, int(round(rgba[3] * 255)))) if len(rgba) > 3 else 255
+    value = (a << 24) | (r << 16) | (g << 8) | b
+    return value - 0x100000000 if value > 0x7FFFFFFF else value
+
+
+def rgba_from_argb(value):
+    if value is None:
+        return (0.8, 0.8, 0.8, 1.0)
+    value = int(value) & 0xFFFFFFFF
+    a = ((value >> 24) & 255) / 255.0
+    r = ((value >> 16) & 255) / 255.0
+    g = ((value >> 8) & 255) / 255.0
+    b = (value & 255) / 255.0
+    return (r, g, b, a)
+
+
+def object_path(obj):
+    names = [obj.name]
+    parent = obj.parent
+    while parent:
+        names.append(parent.name)
+        parent = parent.parent
+    return "/".join(reversed(names))
+
+
+def ensure_parent_path(path):
+    parts = [p for p in path.split("/") if p]
+    if len(parts) <= 1:
+        return None, parts[0] if parts else "PE_Object"
+
+    parent = None
+    current_path = []
+    for part in parts[:-1]:
+        current_path.append(part)
+        name = "/".join(current_path)
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            obj = bpy.data.objects.new(name, None)
+            bpy.context.collection.objects.link(obj)
+        obj.empty_display_type = "PLAIN_AXES"
+        if parent and obj.parent is None:
+            obj.parent = parent
+        parent = obj
+    return parent, parts[-1]
+
+
+def texture_dto_from_image(image):
+    if image is None:
+        return None
+    path = cache_image_file(image)
+    return {
+        "name": image.name,
+        "filename": path,
+        "channel": 0,
+        "u_offset": 0.0,
+        "v_offset": 0.0,
+        "u_tiling": 1.0,
+        "v_tiling": 1.0,
+        "rotation": 0.0,
+    }
+
+
+def find_principled_bsdf(material):
+    if not material or not material.use_nodes:
+        return None
+    for node in material.node_tree.nodes:
+        if node.type == "BSDF_PRINCIPLED":
+            return node
+    return None
+
+
+def linked_input(node, names):
+    if not node:
+        return None
+    for name in names:
+        socket = node.inputs.get(name)
+        if socket:
+            return socket
+    return None
+
+
+def image_from_socket(socket, visited=None):
+    if not socket or not socket.is_linked:
+        return None
+    if visited is None:
+        visited = set()
+
+    for link in socket.links:
+        node = link.from_node
+        if node.name in visited:
+            continue
+        visited.add(node.name)
+        if node.bl_idname == "ShaderNodeTexImage" and node.image:
+            return node.image
+        for input_socket in node.inputs:
+            image = image_from_socket(input_socket, visited)
+            if image:
+                return image
+    return None
+
+
+def texture_name_matches(image, tokens):
+    if not image:
+        return False
+    text = (image.name or "") + " " + (image.filepath or "")
+    lower = text.lower()
+    return any(token.lower() in lower for token in tokens)
+
+
+def find_named_image_texture(material, tokens):
+    if not material or not material.use_nodes:
+        return None
+    for node in material.node_tree.nodes:
+        if node.bl_idname == "ShaderNodeTexImage" and node.image and texture_name_matches(node.image, tokens):
+            return texture_dto_from_image(node.image)
+    return None
+
+
+def find_material_textures(material):
+    result = {
+        "diffuse_texture": None,
+        "bump_texture": None,
+        "orm_texture": None,
+    }
+    if not material or not material.use_nodes:
+        return result
+
+    bsdf = find_principled_bsdf(material)
+    base_image = image_from_socket(linked_input(bsdf, ("Base Color", "BaseColor")))
+    normal_image = image_from_socket(linked_input(bsdf, ("Normal",)))
+    roughness_image = image_from_socket(linked_input(bsdf, ("Roughness",)))
+    metallic_image = image_from_socket(linked_input(bsdf, ("Metallic",)))
+
+    result["diffuse_texture"] = texture_dto_from_image(base_image) or find_named_image_texture(
+        material, ("BaseColor", "Diffuse", "Albedo")
+    )
+    result["bump_texture"] = texture_dto_from_image(normal_image) or find_named_image_texture(
+        material, ("Normal",)
+    )
+
+    orm_image = None
+    for candidate in (roughness_image, metallic_image):
+        if texture_name_matches(candidate, ("OcclusionRoughnessMetallic", "RoughnessMetallic", "ORM")):
+            orm_image = candidate
+            break
+    if orm_image is None and roughness_image and roughness_image == metallic_image:
+        orm_image = roughness_image
+    result["orm_texture"] = texture_dto_from_image(orm_image) or find_named_image_texture(
+        material, ("OcclusionRoughnessMetallic", "RoughnessMetallic", "ORM")
+    )
+    return result
+
+
+def export_material(material):
+    if material is None:
+        return {
+            "name": "Default",
+            "diffuse": argb_from_rgba((0.8, 0.8, 0.8, 1.0)),
+            "ambient": argb_from_rgba((0.8, 0.8, 0.8, 1.0)),
+            "specular": argb_from_rgba((1.0, 1.0, 1.0, 1.0)),
+            "emission": argb_from_rgba((0.0, 0.0, 0.0, 1.0)),
+            "opacity": 1.0,
+        }
+
+    rgba = material.diffuse_color
+    alpha = rgba[3] if len(rgba) > 3 else 1.0
+    textures = find_material_textures(material)
+    return {
+        "name": material.name,
+        "diffuse": argb_from_rgba(rgba),
+        "ambient": argb_from_rgba(rgba),
+        "specular": argb_from_rgba((1.0, 1.0, 1.0, 1.0)),
+        "emission": argb_from_rgba((0.0, 0.0, 0.0, 1.0)),
+        "opacity": alpha,
+        "diffuse_texture": textures.get("diffuse_texture"),
+        "bump_texture": textures.get("bump_texture"),
+        "orm_texture": textures.get("orm_texture"),
+    }
+
+
+def export_object(obj, depsgraph):
+    obj_eval = obj.evaluated_get(depsgraph)
+    mesh = obj_eval.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+    try:
+        mesh.calc_loop_triangles()
+
+        vertices = [[v.co.x, v.co.y, v.co.z] for v in mesh.vertices]
+        faces = []
+        normals = []
+        material_ids = []
+        smooth_groups = []
+
+        uv_layers = []
+        for uv_layer in mesh.uv_layers:
+            uv_layers.append({
+                "name": uv_layer.name,
+                "coords": [],
+                "faces": [],
+            })
+
+        def loop_normal(loop_index, fallback):
+            if hasattr(mesh, "corner_normals"):
+                normal = mesh.corner_normals[loop_index].vector
+            else:
+                normal = mesh.loops[loop_index].normal
+            if normal.length == 0:
+                normal = fallback
+            return [normal.x, normal.y, normal.z]
+
+        for tri in mesh.loop_triangles:
+            faces.append([int(i) for i in tri.vertices])
+            material_ids.append(int(tri.material_index) + 1)
+            smooth_groups.append(1 if mesh.polygons[tri.polygon_index].use_smooth else 0)
+
+            for loop_index in tri.loops:
+                normals.append(loop_normal(loop_index, tri.normal))
+
+            for layer_index, uv_layer in enumerate(mesh.uv_layers):
+                uv_face = []
+                for loop_index in tri.loops:
+                    uv = uv_layer.data[loop_index].uv
+                    uv_face.append(len(uv_layers[layer_index]["coords"]))
+                    uv_layers[layer_index]["coords"].append([uv.x, uv.y])
+                uv_layers[layer_index]["faces"].append(uv_face)
+
+        material = obj.active_material
+        if material is None and obj.material_slots:
+            material = obj.material_slots[0].material
+
+        pe_matrix = pe_axis_matrix() @ obj.matrix_world
+        return {
+            "name": object_path(obj),
+            "user_data": "",
+            "world_matrix": matrix_to_3x4(pe_matrix),
+            "mesh": {
+                "vertices": vertices,
+                "faces": faces,
+                "normals": normals,
+                "uv_layers": uv_layers,
+                "material_ids": material_ids,
+                "smooth_groups": smooth_groups,
+            },
+            "material": export_material(material),
+        }
+    finally:
+        obj_eval.to_mesh_clear()
+
+
+def export_scene_dict(selected_only):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    objects = bpy.context.selected_objects if selected_only else bpy.context.scene.objects
+    nodes = []
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        nodes.append(export_object(obj, depsgraph))
+    return {
+        "user_data": "Blender PostEngineer bridge",
+        "nodes": nodes,
+    }
+
+
+EXPORT_JOB = None
+EXPORT_REPORT = '尚未检查'
+
+
+def texture_warnings(obj):
+    warnings = []
+    for slot in obj.material_slots:
+        material = slot.material
+        if not material or not material.use_nodes: continue
+        for node in material.node_tree.nodes:
+            image = getattr(node, 'image', None)
+            if not image or image.source in {'GENERATED','VIEWER'} or image.packed_file or image.packed_files:
+                continue
+            filename = bpy.path.abspath(image.filepath, library=image.library)
+            if image.source == 'TILED':
+                paths = [filename.replace('<UDIM>', str(t.number)).replace('<UVTILE>', 'u%d_v%d' % ((t.number-1001)%10+1,(t.number-1001)//10+1)) for t in image.tiles]
+            else: paths = [filename]
+            for path in paths:
+                if not path or not Path(path).is_file(): warnings.append(obj.name+'：找不到贴图 '+(path or image.name))
+    return list(dict.fromkeys(warnings))
+
+
+def check_export_steps(objects, errors, warnings):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    for index, obj in enumerate(objects):
+        yield index/max(1,len(objects)), '检查 %d/%d · %s' % (index+1,len(objects),obj.name)
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = None
+        try:
+            if not all(math.isfinite(v) for row in obj.matrix_world for v in row):
+                errors.append(obj.name+'：变换矩阵包含异常数值')
+            mesh = evaluated.to_mesh(preserve_all_data_layers=True,depsgraph=depsgraph)
+            mesh.calc_loop_triangles()
+            if not mesh.vertices or not mesh.loop_triangles: errors.append(obj.name+'：没有有效三角网格')
+            collections = [('顶点',(v.co for v in mesh.vertices)),('法线',(n.vector for n in mesh.corner_normals))]
+            collections.extend(('UV '+layer.name,(v.uv for v in layer.data)) for layer in mesh.uv_layers)
+            for title, values in collections:
+                for i, vector in enumerate(values):
+                    if not all(math.isfinite(float(v)) for v in vector):
+                        errors.append(obj.name+'：'+title+'包含 NaN/无穷数值（索引 %d）'%i)
+                        break
+                    if i%4096 == 0: yield index/max(1,len(objects)), '检查 · '+obj.name+' · '+title
+        except Exception as exc:
+            errors.append(obj.name+'：网格检查失败 '+str(exc))
+        finally:
+            if mesh is not None: evaluated.to_mesh_clear()
+        warnings.extend(texture_warnings(obj))
+
+
+def validate_export_objects(objects):
+    objects = [o for o in objects if o.type == 'MESH']
+    errors, warnings = [], []
+    for _ in check_export_steps(objects, errors, warnings): pass
+    save_export_report(errors,warnings)
+    return objects,errors,warnings
+
+
+def save_export_report(errors,warnings):
+    global EXPORT_REPORT
+    EXPORT_REPORT = '\n'.join(['错误：%d；警告：%d'%(len(errors),len(warnings))]+errors+warnings)
+    text = bpy.data.texts.get('PE_导出检查报告') or bpy.data.texts.new('PE_导出检查报告')
+    text.clear()
+    text.write(EXPORT_REPORT)
+
+
+class ModelExportJob:
+    def __init__(self, objects, target=None):
+        self.objects = objects
+        self.target = target
+        self.temp = tempfile.TemporaryDirectory(prefix='pe_blender_')
+        self.path = str(Path(self.temp.name)/'scene.json')
+        self.errors, self.warnings = [], []
+        self.stage = '写出'
+        self.fraction = 0.0
+        self.label = '准备写出并检查'
+        self.cancel_requested = False
+        self.process = None
+        self.logs = None
+        self.listener_stopped = False
+        self.closed = False
+        save_export_report([], [])
+        self.steps = write_scene_steps(self.path,objects,self.warnings)
+
+    @property
+    def cancellable(self): return self.process is None
+
+    def tick(self):
+        if self.cancel_requested and self.cancellable: return 'CANCELLED'
+        if self.process is not None:
+            if self.process.poll() is None: return None
+            self.logs.seek(0)
+            message = self.logs.read().decode('utf-8-sig',errors='replace')
+            if self.process.returncode: raise RuntimeError(message or 'PE 桥接失败')
+            return 'FINISHED'
+        try:
+            fraction,self.label = next(self.steps)
+            self.fraction = fraction
+            return None
+        except StopIteration:
+            if self.stage == '写出':
+                save_export_report(self.errors,self.warnings)
+                self.stage = '提交'
+                self.label = '准备提交 · 此时仍可取消'
+                return None
+            if self.target:
+                # Preserve existing destination on cancellation or failed write.
+                staging = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=str(Path(self.target).parent),delete=False) as output:
+                        staging = output.name
+                        with open(self.path,'rb') as source: shutil.copyfileobj(source,output)
+                    os.replace(staging,self.target)
+                finally:
+                    if staging and os.path.exists(staging): os.remove(staging)
+                return 'FINISHED'
+            bridge,dh = bridge_paths()
+            suppress_listener_dialogs(3600)
+            self.listener_stopped = True
+            stop_listener_process()
+            cleanup_stale_bridge_listeners()
+            env = os.environ.copy(); env['PE_DH_DLL'] = dh
+            self.logs = tempfile.TemporaryFile()
+            self.process = subprocess.Popen([bridge,'export','--dh',dh,'--input',self.path],
+                stdout=self.logs,stderr=self.logs,env=env,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            self.label = '等待 PE · 已提交，不可取消'
+            self.fraction = 1.0
+            return None
+
+    def close(self):
+        global LISTENER_SUPPRESS_UNTIL
+        if self.closed: return
+        self.closed = True
+        save_export_report(self.errors,self.warnings)
+        try:
+            self.steps.close()
+            if self.logs: self.logs.close()
+            self.temp.cleanup()
+        finally:
+            if self.listener_stopped:
+                LISTENER_SUPPRESS_UNTIL = time.time()+5
+                start_listener_process()
+
+
+class ExportTaskMixin:
+    def execute(self, context):
+        global EXPORT_JOB
+        if EXPORT_JOB is not None:
+            self.report({'WARNING'},'已有模型导出任务')
+            return {'CANCELLED'}
+        objects = [o for o in (context.selected_objects if self.selected_only else context.scene.objects) if o.type == 'MESH']
+        if not objects:
+            self.report({'WARNING'},'没有可导出的网格对象')
+            return {'CANCELLED'}
+        self._job = ModelExportJob(objects,getattr(self,'filepath',None))
+        EXPORT_JOB = self._job
+        self._timer = None
+        if bpy.app.background:
+            try:
+                while True:
+                    result = self._job.tick()
+                    if result: return self.finish(context,result)
+                    if self._job.process: time.sleep(.05)
+            except Exception as exc:
+                self._job.errors.append(str(exc))
+                self.report({'ERROR'},str(exc)); return self.finish(context,'CANCELLED')
+        self._timer = context.window_manager.event_timer_add(.03,window=context.window)
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self,context,event):
+        if event.type == 'ESC' and self._job.cancellable:
+            self._job.cancel_requested = True
+        if event.type not in {'TIMER','ESC'}: return {'PASS_THROUGH'}
+        try:
+            deadline = time.perf_counter() + 0.012
+            while True:
+                result = self._job.tick()
+                if result or self._job.process is not None or self._job.stage == '提交' or time.perf_counter() >= deadline:
+                    break
+            for window in context.window_manager.windows:
+                for area in window.screen.areas:
+                    if area.type == 'VIEW_3D': area.tag_redraw()
+            if result: return self.finish(context,result)
+        except Exception as exc:
+            self._job.errors.append(str(exc))
+            self.report({'ERROR'},str(exc)); return self.finish(context,'CANCELLED')
+        return {'RUNNING_MODAL'}
+
+    def finish(self,context,result):
+        global EXPORT_JOB
+        try:
+            self._job.close()
+        finally:
+            EXPORT_JOB = None
+            if self._timer: context.window_manager.event_timer_remove(self._timer)
+            if context.screen:
+                for area in context.screen.areas: area.tag_redraw()
+        if result == 'FINISHED':
+            self.report({'WARNING'} if self._job.warnings else {'INFO'},'已导出 %d 个模型；%d 条警告'%(len(self._job.objects),len(self._job.warnings)))
+        elif self._job.cancel_requested: self.report({'INFO'},'已取消，未发送到 PE')
+        return {result}
+
+
+class PE_OT_cancel_export(bpy.types.Operator):
+    bl_idname = 'pe_bridge.cancel_export'
+    bl_label = '取消导出'
+    def execute(self,context):
+        if EXPORT_JOB and EXPORT_JOB.cancellable: EXPORT_JOB.cancel_requested = True
+        return {'FINISHED'}
+
+
+class PE_OT_export_report(bpy.types.Operator):
+    bl_idname = 'pe_bridge.export_report'
+    bl_label = '导出检查报告'
+    page: IntProperty(name='页码', default=1, min=1)
+
+    def invoke(self, context, event):
+        text = bpy.data.texts.get('PE_导出检查报告')
+        report = text.as_string() if text else EXPORT_REPORT
+        self._lines = []
+        for line in report.splitlines():
+            self._lines.extend(textwrap.wrap(line, width=48, replace_whitespace=False) or [''])
+        self.page = 1
+        return context.window_manager.invoke_props_dialog(self, width=620)
+
+    def draw(self, context):
+        lines = getattr(self, '_lines', ['尚未检查'])
+        pages = max(1, (len(lines)+13)//14)
+        page = min(self.page, pages)
+        row = self.layout.row(align=True)
+        row.prop(self, 'page')
+        row.label(text='第 %d / %d 页' % (page, pages))
+        box = self.layout.box()
+        for line in lines[(page-1)*14:page*14]:
+            box.label(text=line)
+        self.layout.label(text='写出遇到错误即停止；报告仅包含已处理部分。')
+
+    def execute(self, context):
+        return {'FINISHED'}
+
+
+def available_memory_bytes():
+    if os.name == 'nt':
+        try:
+            import ctypes
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [('length', ctypes.c_uint32), ('load', ctypes.c_uint32)] + [
+                    (name, ctypes.c_uint64) for name in
+                    ('total_phys','avail_phys','total_page','avail_page','total_virtual','avail_virtual','extended')]
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return status.avail_phys
+        except (AttributeError, OSError):
+            pass
+    return None
+
+
+class AdaptiveJsonBatch:
+    """Bound temporary memory and tune against observed single-thread throughput."""
+    def __init__(self):
+        memory = available_memory_bytes()
+        # Conservative estimate for batch lists, numbers and encoded text together.
+        budget = min(32 * 1024**2, memory // 256) if memory is not None else 4 * 1024**2
+        self.limit = max(512, min(65536, budget // 512))
+        self.size = min(self.limit, 4096 if (os.cpu_count() or 1) >= 4 else 1024)
+
+    def observe(self, elapsed):
+        # Aim at 8 ms per batch; allow only gradual growth to avoid UI stalls.
+        ratio = max(0.5, min(1.5, 0.008 / max(elapsed, 0.000001)))
+        self.size = max(512, min(self.limit, int(self.size * ratio)))
+
+
+def stream_object_json(handle, obj, depsgraph, textures=None):
+    """Write mesh collections directly, yielding every 2048 values to the UI."""
+    label = object_path(obj)
+    def dump(value):
+        handle.write(json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False))
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    batching = AdaptiveJsonBatch()
+    def array(values, total, stage):
+        handle.write('[')
+        iterator = iter(values)
+        written = 0
+        while True:
+            started = time.perf_counter()
+            batch = list(itertools.islice(iterator, batching.size))
+            if not batch: break
+            try:
+                encoded = encoder.encode(batch)
+            except (ValueError, TypeError) as exc:
+                for offset, value in enumerate(batch):
+                    try: encoder.encode(value)
+                    except (ValueError, TypeError) as detail:
+                        raise ValueError('%s 索引 %d：%s' % (stage,written+offset,detail)) from detail
+                raise exc
+            if written: handle.write(',')
+            handle.write(encoded[1:-1])
+            written += len(batch)
+            del batch, encoded
+            batching.observe(time.perf_counter() - started)
+            yield stage, written / max(1,total)
+        handle.write(']')
+        yield stage, 1.0
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+    try:
+        mesh.calc_loop_triangles()
+        triangles = mesh.loop_triangles
+        if not mesh.vertices or not triangles:
+            raise ValueError(label + '：没有可导出的三角网格')
+        matrix = matrix_to_3x4(pe_axis_matrix() @ obj.matrix_world)
+        if not all(math.isfinite(v) for v in matrix):
+            raise ValueError(label + '：变换矩阵包含异常数值')
+        handle.write('{"name":'); dump(label)
+        handle.write(',"user_data":"","world_matrix":'); dump(matrix)
+        handle.write(',"mesh":{"vertices":')
+        yield from array(([v.co.x,v.co.y,v.co.z] for v in mesh.vertices), len(mesh.vertices), '顶点')
+        handle.write(',"faces":')
+        yield from array((list(t.vertices) for t in triangles), len(triangles), '三角面')
+        def normals():
+            for tri in triangles:
+                for index in tri.loops:
+                    normal = mesh.corner_normals[index].vector if hasattr(mesh, 'corner_normals') else mesh.loops[index].normal
+                    if normal.length == 0: normal = tri.normal
+                    yield list(normal)
+        handle.write(',"normals":')
+        yield from array(normals(), len(triangles)*3, '法线')
+        handle.write(',"uv_layers":[')
+        for channel, layer in enumerate(mesh.uv_layers):
+            if channel: handle.write(',')
+            handle.write('{"name":'); dump(layer.name)
+            handle.write(',"coords":')
+            yield from array((list(layer.data[i].uv) for t in triangles for i in t.loops), len(triangles)*3, 'UV '+layer.name)
+            handle.write(',"faces":')
+            yield from array(([i*3,i*3+1,i*3+2] for i in range(len(triangles))), len(triangles), 'UV 面')
+            handle.write('}')
+        handle.write('],"material_ids":')
+        yield from array((int(t.material_index)+1 for t in triangles), len(triangles), '材质索引')
+        handle.write(',"smooth_groups":')
+        yield from array((1 if mesh.polygons[t.polygon_index].use_smooth else 0 for t in triangles), len(triangles), '平滑组')
+        handle.write('},"material":')
+        material = obj.active_material
+        if material is None and obj.material_slots: material = obj.material_slots[0].material
+        dump(textures.material(material) if textures is not None else export_material(material))
+        handle.write('}')
+    except Exception as exc:
+        raise ValueError(label + '：' + str(exc)) from exc
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def write_scene_steps(path, objects, warnings=None):
+    textures = ModelTextureSession()
+    stream = _write_scene_steps(path, objects, warnings, textures)
+    try:
+        yield from stream
+    finally:
+        stream.close()
+        textures.clear()
+
+
+def _write_scene_steps(path, objects, warnings, textures):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    objects = [obj for obj in objects if obj.type == 'MESH']
+    stages = 7
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write('{"user_data":"Blender PostEngineer bridge","nodes":[')
+        for index, obj in enumerate(objects):
+            yield index/max(1,len(objects)), '%d/%d · %s · 写出并检查' % (index+1,len(objects),obj.name)
+            if warnings is not None:
+                warnings.extend(texture_warnings(obj))
+            if index: handle.write(',')
+            previous = None
+            stage_index = -1
+            total_stages = stages + 2*len(obj.data.uv_layers)
+            stream = stream_object_json(handle, obj, depsgraph, textures)
+            try:
+                for stage, fraction in stream:
+                    if stage != previous: stage_index += 1
+                    previous = stage
+                    fraction = (index + min(0.99, (stage_index+fraction)/total_stages))/max(1,len(objects))
+                    yield fraction, '%d/%d · %s · %s' % (index+1,len(objects),obj.name,stage)
+            finally:
+                stream.close()
+        handle.write(']}')
+    yield 1.0, '模型数据准备完成'
+
+
+def write_scene_json(path, objects, progress=None):
+    objects = [obj for obj in objects if obj.type == 'MESH']
+    for fraction, text in write_scene_steps(path, objects):
+        if progress: progress(fraction*len(objects),len(objects),text)
+    return len(objects)
+
+
+def export_models_to_pe(objects, progress=None):
+    with tempfile.TemporaryDirectory(prefix="pe_blender_") as temp_dir:
+        json_path = str(Path(temp_dir) / "scene.json")
+        count = write_scene_json(json_path, objects, progress)
+        if progress:
+            progress(0, 0, "正在启动 PE 桥接")
+        suppress_listener_dialogs(30.0)
+        stop_listener_process()
+        try:
+            cleanup_stale_bridge_listeners()
+            # No Python mesh DTO remains alive when the bridge starts.
+            run_bridge("export", input_path=json_path)
+        finally:
+            suppress_listener_dialogs(5.0)
+            start_listener_process()
+        return count
+
+
+def export_data_to_pe(data):
+    suppress_listener_dialogs(30.0)
+    stop_listener_process()
+    cleanup_stale_bridge_listeners()
+    try:
+        with tempfile.TemporaryDirectory(prefix="pe_blender_") as temp_dir:
+            json_path = str(Path(temp_dir) / "scene.json")
+            write_json(json_path, data)
+            run_bridge("export", input_path=json_path)
+    finally:
+        suppress_listener_dialogs(5.0)
+        start_listener_process()
+
+
+def create_material(data):
+    if not data:
+        return None
+
+    name = data.get("name") or "PE_Material"
+    material = bpy.data.materials.new(name)
+    color = rgba_from_argb(data.get("diffuse"))
+    opacity = float(data.get("opacity", color[3]))
+    material.diffuse_color = (color[0], color[1], color[2], opacity)
+    material.use_nodes = True
+
+    def principled_bsdf():
+        for node in material.node_tree.nodes:
+            if node.type == "BSDF_PRINCIPLED":
+                return node
+        return material.node_tree.nodes.get("Principled BSDF")
+
+    bsdf = principled_bsdf()
+    if bsdf:
+        bsdf.inputs["Base Color"].default_value = material.diffuse_color
+        bsdf.inputs["Alpha"].default_value = opacity
+
+    def resolve_texture_filename(texture):
+        if not texture:
+            return ""
+        filename = texture.get("filename") or ""
+        if not filename:
+            return ""
+        expanded = bpy.path.abspath(filename)
+        candidates = [
+            expanded,
+            filename,
+            str(texture_cache_dir() / Path(filename).name),
+            str(Path(tempfile.gettempdir()) / "pe_blender_texture_cache" / Path(filename).name),
+        ]
+        for candidate in candidates:
+            if candidate and os.path.exists(candidate):
+                return candidate
+        return ""
+
+    texture_tokens = (
+        "BaseColor",
+        "Diffuse",
+        "Albedo",
+        "Normal",
+        "OcclusionRoughnessMetallic",
+        "RoughnessMetallic",
+        "ORM",
+    )
+
+    def texture_matches(texture, tokens):
+        if not texture:
+            return False
+        text = ((texture.get("filename") or "") + " " + (texture.get("name") or "")).lower()
+        return any(token.lower() in text for token in tokens)
+
+    def texture_prefix(path):
+        stem = Path(path).stem
+        lower = stem.lower()
+        best_index = len(stem)
+        for token in texture_tokens:
+            index = lower.find(token.lower())
+            if index >= 0:
+                best_index = min(best_index, index)
+        return stem[:best_index].rstrip(" _-.").lower()
+
+    def sibling_texture(texture, tokens):
+        filename = resolve_texture_filename(texture)
+        if not filename:
+            return None
+        directory = Path(filename).parent
+        basis_prefix = texture_prefix(filename)
+        best_path = None
+        best_score = -1
+        try:
+            for path in directory.iterdir():
+                if not path.is_file():
+                    continue
+                lower = path.stem.lower()
+                if not any(token.lower() in lower for token in tokens):
+                    continue
+                score = 0
+                if basis_prefix and lower.startswith(basis_prefix):
+                    score += 100
+                if path == Path(filename):
+                    score += 10
+                if score > best_score:
+                    best_path = path
+                    best_score = score
+        except OSError:
+            return None
+        if best_path:
+            copy = dict(texture)
+            copy["filename"] = str(best_path)
+            copy["name"] = best_path.stem
+            return copy
+        return None
+
+    def add_image_node(texture, label):
+        filename = resolve_texture_filename(texture)
+        if not filename:
+            return None
+        image = bpy.data.images.load(filename, check_existing=True)
+        tex_node = material.node_tree.nodes.new("ShaderNodeTexImage")
+        tex_node.label = label
+        tex_node.name = label
+        tex_node.image = image
+        return tex_node
+
+    base_texture = data.get("diffuse_texture")
+    if not base_texture:
+        for key in ("ao_texture", "emission_texture", "specular_texture", "alpha_texture", "bump_texture", "orm_texture"):
+            if data.get(key):
+                base_texture = data.get(key)
+                break
+    if base_texture and not texture_matches(base_texture, ("BaseColor", "Diffuse", "Albedo")):
+        found_base = sibling_texture(base_texture, ("BaseColor", "Diffuse", "Albedo"))
+        if found_base:
+            base_texture = found_base
+
+    normal_texture = data.get("bump_texture") or sibling_texture(base_texture, ("Normal",))
+    orm_texture = data.get("orm_texture")
+    if not orm_texture and texture_matches(data.get("ao_texture"), ("OcclusionRoughnessMetallic", "RoughnessMetallic", "ORM")):
+        orm_texture = data.get("ao_texture")
+    if not orm_texture:
+        orm_texture = sibling_texture(base_texture, ("OcclusionRoughnessMetallic", "RoughnessMetallic", "ORM"))
+
+    if bsdf:
+        base_node = add_image_node(base_texture, "PE_BaseColor")
+        if base_node:
+            base_node.image.colorspace_settings.name = "sRGB"
+
+        alpha_node = add_image_node(data.get("alpha_texture"), "PE_Alpha")
+        if alpha_node and "Alpha" in alpha_node.outputs:
+            material.node_tree.links.new(alpha_node.outputs["Alpha"], bsdf.inputs["Alpha"])
+            material.blend_method = "BLEND"
+
+        emission_node = add_image_node(data.get("emission_texture"), "PE_Emission")
+        if emission_node and "Emission Color" in bsdf.inputs:
+            material.node_tree.links.new(emission_node.outputs["Color"], bsdf.inputs["Emission Color"])
+            if "Emission Strength" in bsdf.inputs:
+                bsdf.inputs["Emission Strength"].default_value = 1.0
+
+        normal_node_texture = add_image_node(normal_texture, "PE_Normal")
+        if normal_node_texture and "Normal" in bsdf.inputs:
+            normal_node_texture.image.colorspace_settings.name = "Non-Color"
+            normal_map = material.node_tree.nodes.new("ShaderNodeNormalMap")
+            material.node_tree.links.new(normal_node_texture.outputs["Color"], normal_map.inputs["Color"])
+            material.node_tree.links.new(normal_map.outputs["Normal"], bsdf.inputs["Normal"])
+
+        orm_node = add_image_node(orm_texture, "PE_OcclusionRoughnessMetallic")
+        ao_output = None
+        if orm_node:
+            orm_node.image.colorspace_settings.name = "Non-Color"
+            separate = material.node_tree.nodes.new("ShaderNodeSeparateColor")
+            material.node_tree.links.new(orm_node.outputs["Color"], separate.inputs["Color"])
+            ao_output = separate.outputs["Red"]
+            if "Roughness" in bsdf.inputs:
+                material.node_tree.links.new(separate.outputs["Green"], bsdf.inputs["Roughness"])
+            if "Metallic" in bsdf.inputs:
+                material.node_tree.links.new(separate.outputs["Blue"], bsdf.inputs["Metallic"])
+
+        if base_node:
+            if ao_output:
+                mix = material.node_tree.nodes.new("ShaderNodeMixRGB")
+                mix.label = "PE_AO_Multiply"
+                mix.name = "PE_AO_Multiply"
+                mix.blend_type = "MULTIPLY"
+                mix.inputs["Fac"].default_value = 1.0
+                material.node_tree.links.new(base_node.outputs["Color"], mix.inputs["Color1"])
+                material.node_tree.links.new(ao_output, mix.inputs["Color2"])
+                material.node_tree.links.new(mix.outputs["Color"], bsdf.inputs["Base Color"])
+            else:
+                material.node_tree.links.new(base_node.outputs["Color"], bsdf.inputs["Base Color"])
+
+    if opacity < 1.0:
+        material.blend_method = "BLEND"
+        material.use_screen_refraction = True
+
+    return material
+
+
+def normalized_normal(value, fallback=(0.0, 0.0, 1.0)):
+    if not isinstance(value, (list, tuple)) or len(value) < 3:
+        return fallback
+    try:
+        x = float(value[0])
+        y = float(value[1])
+        z = float(value[2])
+    except (TypeError, ValueError):
+        return fallback
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+        return fallback
+    length = math.sqrt(x * x + y * y + z * z)
+    if length <= 1.0e-8:
+        return fallback
+    return (x / length, y / length, z / length)
+
+
+def mesh_loop_fallback_normals(mesh):
+    fallbacks = [(0.0, 0.0, 1.0)] * len(mesh.loops)
+    for poly in mesh.polygons:
+        normal = (poly.normal.x, poly.normal.y, poly.normal.z)
+        normal = normalized_normal(normal)
+        for loop_index in poly.loop_indices:
+            fallbacks[loop_index] = normal
+    return fallbacks
+
+
+def apply_import_normals(mesh, normals):
+    if not normals or len(normals) != len(mesh.loops):
+        return
+
+    for poly in mesh.polygons:
+        poly.use_smooth = True
+
+    fallbacks = mesh_loop_fallback_normals(mesh)
+    loop_normals = [
+        normalized_normal(normals[index], fallbacks[index])
+        for index in range(len(mesh.loops))
+    ]
+
+    if bpy.app.version >= (5, 2, 0):
+        accum = [[0.0, 0.0, 0.0] for _ in mesh.vertices]
+        counts = [0] * len(mesh.vertices)
+        for loop_index, loop in enumerate(mesh.loops):
+            vertex_index = loop.vertex_index
+            normal = loop_normals[loop_index]
+            accum[vertex_index][0] += normal[0]
+            accum[vertex_index][1] += normal[1]
+            accum[vertex_index][2] += normal[2]
+            counts[vertex_index] += 1
+
+        vertex_normals = []
+        for vertex_index, total in enumerate(accum):
+            if counts[vertex_index]:
+                vertex_normals.append(normalized_normal(total))
+            else:
+                vertex_normals.append((0.0, 0.0, 1.0))
+
+        mesh.normals_split_custom_set_from_vertices(vertex_normals)
+    else:
+        mesh.normals_split_custom_set(loop_normals)
+
+    mesh.update()
+
+
+def split_mesh_for_blender52_normals(mesh_data):
+    vertices = mesh_data.get("vertices", [])
+    faces = mesh_data.get("faces", [])
+    normals = mesh_data.get("normals", [])
+    loop_count = sum(len(face) for face in faces)
+    if not vertices or not faces or len(normals) != loop_count:
+        return mesh_data, None
+
+    split_vertices = []
+    split_faces = []
+    vertex_normals = []
+    loop_index = 0
+    for face in faces:
+        split_face = []
+        for vertex_index in face:
+            if vertex_index < 0 or vertex_index >= len(vertices):
+                loop_index += 1
+                continue
+            split_face.append(len(split_vertices))
+            split_vertices.append(vertices[vertex_index])
+            vertex_normals.append(normalized_normal(normals[loop_index]))
+            loop_index += 1
+        if len(split_face) >= 3:
+            split_faces.append(split_face)
+
+    split_data = dict(mesh_data)
+    split_data["vertices"] = split_vertices
+    split_data["faces"] = split_faces
+    split_data["normals"] = []
+    return split_data, vertex_normals
+
+
+def import_scene_dict(scene_data):
+    created = []
+    for node in scene_data.get("nodes", []):
+        mesh_data = node.get("mesh")
+        if not mesh_data:
+            continue
+
+        vertex_normals = None
+        if bpy.app.version >= (5, 2, 0):
+            mesh_data, vertex_normals = split_mesh_for_blender52_normals(mesh_data)
+
+        name = node.get("name") or "PE_Object"
+        parent, leaf_name = ensure_parent_path(name)
+
+        mesh = bpy.data.meshes.new(leaf_name + "_mesh")
+        mesh.from_pydata(mesh_data.get("vertices", []), [], mesh_data.get("faces", []))
+        mesh.update()
+
+        material = create_material(node.get("material"))
+        if material:
+            mesh.materials.append(material)
+            for index, material_id in enumerate(mesh_data.get("material_ids", [])):
+                if index < len(mesh.polygons):
+                    mesh.polygons[index].material_index = max(0, int(material_id) - 1)
+
+        for index, smooth_group in enumerate(mesh_data.get("smooth_groups", [])):
+            if index < len(mesh.polygons):
+                mesh.polygons[index].use_smooth = int(smooth_group) != 0
+
+        if vertex_normals and len(vertex_normals) == len(mesh.vertices):
+            try:
+                for poly in mesh.polygons:
+                    poly.use_smooth = True
+                mesh.normals_split_custom_set_from_vertices(vertex_normals)
+                mesh.update()
+            except Exception:
+                for poly in mesh.polygons:
+                    poly.use_smooth = True
+        else:
+            try:
+                apply_import_normals(mesh, mesh_data.get("normals", []))
+            except Exception:
+                for poly in mesh.polygons:
+                    poly.use_smooth = True
+
+        for uv_layer_data in mesh_data.get("uv_layers", []):
+            uv_layer = mesh.uv_layers.new(name=uv_layer_data.get("name") or "UVMap")
+            coords = uv_layer_data.get("coords", [])
+            uv_faces = uv_layer_data.get("faces", [])
+            for poly_index, poly in enumerate(mesh.polygons):
+                if poly_index >= len(uv_faces):
+                    continue
+                uv_face = uv_faces[poly_index]
+                for corner, loop_index in enumerate(poly.loop_indices):
+                    if corner < len(uv_face) and uv_face[corner] < len(coords):
+                        uv = coords[uv_face[corner]]
+                        uv_layer.data[loop_index].uv = (uv[0], uv[1])
+
+        obj = bpy.data.objects.new(leaf_name, mesh)
+        bpy.context.collection.objects.link(obj)
+        if parent:
+            obj.parent = parent
+        obj.matrix_world = blender_axis_matrix() @ matrix_from_3x4(node.get("world_matrix"))
+        created.append(obj)
+        del node, mesh_data, vertex_normals
+
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in created:
+        obj.select_set(True)
+    if created:
+        bpy.context.view_layer.objects.active = created[0]
+    return created
+
+
+def write_json(path, data):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+
+
+def json_backend():
+    # Private pure-Python dependency, compatible with both Blender Python versions.
+    directory = str(Path(__file__).parent)
+    sys.path.insert(0, directory)
+    try:
+        return importlib.import_module("pe_bridge_ijson.backends.python")
+    finally:
+        sys.path.remove(directory)
+
+
+def iter_json_nodes(path, chunk_size=65536):
+    backend = json_backend()
+    with open(path, "r", encoding="utf-8-sig") as handle:
+        events = backend.parse(handle, use_float=True, buf_size=chunk_size)
+        first = next(events, None)
+        if first != ("", "start_map", None):
+            raise ValueError("模型 JSON 必须为对象")
+        found = False
+        in_nodes = False
+        builder = None
+        depth = 0
+        for prefix, event, value in events:
+            if prefix == "" and event == "map_key" and value == "nodes":
+                if found:
+                    raise ValueError("重复的 nodes 字段")
+                found = True
+                if next(events, None) != ("nodes", "start_array", None):
+                    raise ValueError("nodes 必须为数组")
+                in_nodes = True
+                continue
+            if in_nodes:
+                if builder is None:
+                    if prefix == "nodes" and event == "end_array":
+                        in_nodes = False
+                        continue
+                    if prefix != "nodes.item" or event != "start_map":
+                        raise ValueError("nodes 数组必须包含对象")
+                    builder = importlib.import_module("pe_bridge_ijson.common").ObjectBuilder()
+                builder.event(event, value)
+                if event in ("start_map", "start_array"):
+                    depth += 1
+                elif event in ("end_map", "end_array"):
+                    depth -= 1
+                if depth == 0:
+                    node = builder.value
+                    builder = None
+                    yield node
+                    del node
+        if not found or in_nodes:
+            raise ValueError("缺少或不完整的 nodes 数组")
+
+
+def read_json(path):
+    with open(path, "r", encoding="utf-8-sig") as handle:
+        return json.load(handle)
+
+
+def read_scene_stream(path):
+    return {"nodes": iter_json_nodes(path)}
+
+
+def import_scene_file(path):
+    # Validate the complete file before changing the scene. Second pass stays bounded.
+    for node in iter_json_nodes(path):
+        del node
+    stream = iter_json_nodes(path)
+    try:
+        return import_scene_dict({"nodes": stream})
+    finally:
+        stream.close()
+
+
+def bridge_paths():
+    prefs = addon_prefs()
+    bridge_pref = prefs.bridge_exe.strip() if prefs.bridge_exe else ""
+    auto_bridge = default_bridge_exe()
+    bridge = bpy.path.abspath(bridge_pref) if bridge_pref else auto_bridge
+    older_bridges = ("peblenderbridge.exe", "peblenderbridge_v2.exe", "peblenderbridge_v3.exe", "peblenderbridge_v4.exe")
+    newer_bridges = ("peblenderbridge_v2.exe", "peblenderbridge_v3.exe", "peblenderbridge_v4.exe", "peblenderbridge_v5.exe")
+    if Path(bridge).name.lower() in older_bridges and Path(auto_bridge).name.lower() in newer_bridges:
+        bridge = auto_bridge
+    dh_dll = resolve_dh_dll()
+    if not os.path.exists(bridge):
+        raise RuntimeError("Bridge exe not found: " + bridge)
+    if not os.path.exists(dh_dll):
+        raise RuntimeError("DH.dll not found. Put DH.dll next to the add-on, or set DH.dll 路径 in preferences.")
+    return bridge, dh_dll
+
+
+def run_bridge(command, input_path=None, output_path=None):
+    bridge, dh_dll = bridge_paths()
+
+    args = [bridge, command, "--dh", dh_dll]
+    if input_path:
+        args.extend(["--input", input_path])
+    if output_path:
+        args.extend(["--output", output_path])
+
+    env = os.environ.copy()
+    env["PE_DH_DLL"] = dh_dll
+    completed = subprocess.run(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(completed.stderr or completed.stdout or "Bridge command failed")
+    if completed.stderr:
+        print(completed.stderr.rstrip())
+    return completed.stdout
+
+
+def listener_temp_dir():
+    path = Path(tempfile.gettempdir()) / "pe_blender_incoming"
+    path.mkdir(parents=True, exist_ok=True)
+    return str(path)
+
+
+def listener_is_running():
+    return LISTENER_PROCESS is not None and LISTENER_PROCESS.poll() is None
+
+
+def stop_listener_process():
+    global LISTENER_PROCESS
+    if listener_is_running():
+        try:
+            LISTENER_PROCESS.terminate()
+            LISTENER_PROCESS.wait(timeout=2)
+        except Exception:
+            try:
+                LISTENER_PROCESS.kill()
+            except Exception:
+                pass
+    LISTENER_PROCESS = None
+
+
+def listener_path_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def mark_pending_files_seen():
+    directory = LISTENER_DIR or listener_temp_dir()
+    if not os.path.isdir(directory):
+        return
+    for path in Path(directory).glob("incoming_*.json"):
+        LISTENER_SEEN.add(listener_path_key(path))
+
+
+def suppress_listener_dialogs(seconds):
+    global LISTENER_SUPPRESS_UNTIL
+    LISTENER_SUPPRESS_UNTIL = max(LISTENER_SUPPRESS_UNTIL, time.time() + seconds)
+    mark_pending_files_seen()
+
+
+def cleanup_stale_bridge_listeners(keep_pid=0):
+    if os.name != "nt":
+        return
+
+    env = os.environ.copy()
+    env["PE_BRIDGE_KEEP_PID"] = str(keep_pid or 0)
+    env["PE_BRIDGE_LISTENER_DIR"] = os.path.normcase(os.path.abspath(listener_temp_dir()))
+    script = r"""
+$keep = [int]$env:PE_BRIDGE_KEEP_PID
+$dir = $env:PE_BRIDGE_LISTENER_DIR.ToLowerInvariant()
+Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -like 'PEBlenderBridge*.exe' -and
+    $_.CommandLine -and
+    $_.CommandLine.ToLowerInvariant().Contains(' listen') -and
+    $_.CommandLine.ToLowerInvariant().Contains($dir) -and
+    $_.ProcessId -ne $keep
+} | ForEach-Object {
+    try { Stop-Process -Id $_.ProcessId -Force } catch {}
+}
+"""
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            env=env,
+            creationflags=creationflags,
+        )
+    except Exception:
+        pass
+
+
+def start_listener_process():
+    global LISTENER_PROCESS, LISTENER_DIR, LISTENER_SEEN, LISTENER_LAST_ERROR, LISTENER_STARTED_AT
+    if listener_is_running():
+        cleanup_stale_bridge_listeners(LISTENER_PROCESS.pid)
+        return True
+
+    try:
+        bridge, dh_dll = bridge_paths()
+        LISTENER_DIR = listener_temp_dir()
+        LISTENER_STARTED_AT = time.time()
+        LISTENER_SEEN = set(listener_path_key(p) for p in Path(LISTENER_DIR).glob("incoming_*.json"))
+        cleanup_stale_bridge_listeners()
+        env = os.environ.copy()
+        env["PE_DH_DLL"] = dh_dll
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        LISTENER_PROCESS = subprocess.Popen(
+            [bridge, "listen", "--dh", dh_dll, "--output-dir", LISTENER_DIR],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            creationflags=creationflags,
+        )
+        LISTENER_LAST_ERROR = ""
+        return True
+    except Exception as exc:
+        LISTENER_PROCESS = None
+        LISTENER_LAST_ERROR = str(exc)
+        return False
+
+
+def pe_listener_poll():
+    global LISTENER_PROCESS
+    if LISTENER_PROCESS is not None and LISTENER_PROCESS.poll() is not None:
+        LISTENER_PROCESS = None
+
+    if LISTENER_PROCESS is None:
+        start_listener_process()
+        return 3.0
+
+    if time.time() < LISTENER_SUPPRESS_UNTIL:
+        mark_pending_files_seen()
+        return 1.0
+
+    if IMPORT_DIALOG_ACTIVE or EXPORT_JOB is not None:
+        return 1.0
+
+    if LISTENER_DIR and os.path.isdir(LISTENER_DIR):
+        for path in sorted(Path(LISTENER_DIR).glob("incoming_*.json")):
+            path_key = listener_path_key(path)
+            if path_key in LISTENER_SEEN:
+                continue
+            try:
+                if LISTENER_STARTED_AT and path.stat().st_mtime < LISTENER_STARTED_AT - 0.5:
+                    LISTENER_SEEN.add(path_key)
+                    continue
+            except OSError:
+                LISTENER_SEEN.add(path_key)
+                continue
+            LISTENER_SEEN.add(path_key)
+            bpy.ops.pe_bridge.confirm_import_pending("INVOKE_DEFAULT", filepath=str(path))
+            break
+
+    return 1.0
+
+
+def ensure_listener_timer():
+    if not listener_is_running():
+        start_listener_process()
+    if not bpy.app.timers.is_registered(pe_listener_poll):
+        bpy.app.timers.register(pe_listener_poll, first_interval=1.0)
+    return 3.0
+
+
+def pending_import_files():
+    directory = LISTENER_DIR or listener_temp_dir()
+    if not os.path.isdir(directory):
+        return []
+    return sorted(Path(directory).glob("incoming_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+class PEBlenderBridgePreferences(bpy.types.AddonPreferences):
+    bl_idname = __name__
+
+    bridge_exe: StringProperty(
+        name="桥接程序",
+        subtype="FILE_PATH",
+        default=default_bridge_exe(),
+    )
+    dh_dll: StringProperty(
+        name="DH.dll 路径（可留空自动查找）",
+        subtype="FILE_PATH",
+        default=DEFAULT_DH_DLL,
+    )
+    texture_cache_dir: StringProperty(
+        name="贴图缓存目录",
+        subtype="DIR_PATH",
+        default=DEFAULT_TEXTURE_CACHE_DIR,
+    )
+    vertex_cache_dir: StringProperty(
+        name="点缓存目录",
+        subtype="DIR_PATH",
+        default=DEFAULT_VERTEX_CACHE_DIR,
+    )
+    vertex_cache_use_preview_range: BoolProperty(
+        name="点缓存使用预览范围",
+        default=False,
+    )
+    vertex_cache_fps: IntProperty(
+        name="点缓存帧率",
+        min=0,
+        max=240,
+        default=0,
+        description="0表示使用Blender场景帧率",
+    )
+
+    vertex_cache_convert_axis: BoolProperty(name="Blender轴转PE轴", default=True)
+    vertex_cache_space: EnumProperty(
+        name="缓存空间", items=(("LOCAL", "局部空间", "推荐：模型继续跟随PE父节点"),
+                                  ("WORLD", "世界空间", "烘焙对象及父级整体变换")), default="LOCAL")
+    vertex_cache_bind_frame: EnumProperty(
+        name="绑定参考帧", items=(("FIRST", "导出第一帧", "使用导出第一帧绑定"),
+                                    ("CURRENT", "当前帧", "使用当前时间轴帧绑定")), default="FIRST")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "bridge_exe")
+        layout.prop(self, "dh_dll")
+        layout.prop(self, "texture_cache_dir")
+        layout.prop(self, "vertex_cache_dir")
+        layout.prop(self, "vertex_cache_use_preview_range")
+        layout.prop(self, "vertex_cache_fps")
+        layout.prop(self, "vertex_cache_convert_axis")
+        layout.prop(self, "vertex_cache_space")
+        layout.prop(self, "vertex_cache_bind_frame")
+        resolved = resolve_dh_dll()
+        layout.label(text="当前 DH.dll：" + (resolved if resolved else "未找到"))
+
+
+class PE_OT_export_json(ExportTaskMixin, bpy.types.Operator, ExportHelper):
+    bl_idname = "pe_bridge.export_json"
+    bl_label = "导出 PE JSON"
+    filename_ext = ".json"
+    selected_only: BoolProperty(name="仅选中对象", default=True)
+
+
+class PE_OT_import_json(bpy.types.Operator, ImportHelper):
+    bl_idname = "pe_bridge.import_json"
+    bl_label = "导入 PE JSON"
+    filename_ext = ".json"
+
+    def execute(self, context):
+        created = import_scene_file(self.filepath)
+        self.report({"INFO"}, "已导入 %d 个对象" % len(created))
+        return {"FINISHED"}
+
+
+class PE_OT_export_to_pe(ExportTaskMixin, bpy.types.Operator):
+    bl_idname = "pe_bridge.export_to_pe"
+    bl_label = "导出到 PE"
+    selected_only: BoolProperty(name="仅选中对象", default=True)
+
+
+class PE_OT_import_from_pe(bpy.types.Operator):
+    bl_idname = "pe_bridge.import_from_pe"
+    bl_label = "从 PE 导入模型"
+
+    def execute(self, context):
+        suppress_listener_dialogs(30.0)
+        stop_listener_process()
+        cleanup_stale_bridge_listeners()
+        try:
+            with tempfile.TemporaryDirectory(prefix="pe_blender_") as temp_dir:
+                json_path = str(Path(temp_dir) / "scene.json")
+                run_bridge("import", output_path=json_path)
+                created = import_scene_file(json_path)
+        finally:
+            suppress_listener_dialogs(3.0)
+            start_listener_process()
+
+        self.report({"INFO"}, "已从 PE 导入 %d 个对象" % len(created))
+        return {"FINISHED"}
+
+
+class PE_OT_start_listener(bpy.types.Operator):
+    bl_idname = "pe_bridge.start_listener"
+    bl_label = "重启 PE 监听"
+
+    def execute(self, context):
+        if listener_is_running():
+            stop_listener_process()
+        cleanup_stale_bridge_listeners()
+        ok = start_listener_process()
+        if not bpy.app.timers.is_registered(pe_listener_poll):
+            bpy.app.timers.register(pe_listener_poll, first_interval=1.0)
+        if ok:
+            self.report({"INFO"}, "PE 监听已启动")
+        else:
+            self.report({"ERROR"}, "PE 监听启动失败: " + LISTENER_LAST_ERROR)
+        return {"FINISHED"}
+
+
+class PE_OT_stop_listener(bpy.types.Operator):
+    bl_idname = "pe_bridge.stop_listener"
+    bl_label = "停止 PE 监听"
+
+    def execute(self, context):
+        if LISTENER_PROCESS is not None and LISTENER_PROCESS.poll() is None:
+            stop_listener_process()
+            self.report({"INFO"}, "PE 监听已停止")
+        else:
+            self.report({"INFO"}, "PE 监听未运行")
+        return {"FINISHED"}
+
+
+class PE_OT_confirm_import_pending(bpy.types.Operator):
+    bl_idname = "pe_bridge.confirm_import_pending"
+    bl_label = "导入 PE 导出的模型"
+
+    filepath: StringProperty(subtype="FILE_PATH")
+
+    def invoke(self, context, event):
+        global IMPORT_DIALOG_ACTIVE
+        if IMPORT_DIALOG_ACTIVE:
+            return {"CANCELLED"}
+        IMPORT_DIALOG_ACTIVE = True
+        return context.window_manager.invoke_props_dialog(self, width=360)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="检测到 PostEngineer 导出的模型。")
+        layout.label(text="点击“导入 PE 导出的模型”导入到当前 Blender 场景。")
+
+    def execute(self, context):
+        global IMPORT_DIALOG_ACTIVE
+        try:
+            created = import_scene_file(self.filepath)
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        finally:
+            IMPORT_DIALOG_ACTIVE = False
+        try:
+            os.remove(self.filepath)
+        except OSError:
+            pass
+        IMPORT_DIALOG_ACTIVE = False
+        self.report({"INFO"}, "已从 PE 导入 %d 个对象" % len(created))
+        return {"FINISHED"}
+
+    def cancel(self, context):
+        global IMPORT_DIALOG_ACTIVE
+        IMPORT_DIALOG_ACTIVE = False
+
+
+class PE_OT_import_latest_pending(bpy.types.Operator):
+    bl_idname = "pe_bridge.import_latest_pending"
+    bl_label = "导入待处理模型"
+
+    def execute(self, context):
+        files = pending_import_files()
+        if not files:
+            self.report({"INFO"}, "没有待处理的 PE 导出模型")
+            return {"CANCELLED"}
+        bpy.ops.pe_bridge.confirm_import_pending("INVOKE_DEFAULT", filepath=str(files[0]))
+        return {"FINISHED"}
+
+
+class PE_OT_clean_texture_cache(bpy.types.Operator):
+    bl_idname = "pe_bridge.clean_texture_cache"
+    bl_label = "清理贴图缓存"
+
+    def execute(self, context):
+        removed_count, removed_bytes = clean_texture_cache_duplicates()
+        mb = removed_bytes / (1024 * 1024)
+        self.report({"INFO"}, "已清理 %d 个重复贴图，释放 %.2f MB" % (removed_count, mb))
+        return {"FINISHED"}
+
+
+class PE_PT_bridge_panel(bpy.types.Panel):
+    bl_label = "PostEngineer 互导"
+    bl_idname = "PE_PT_bridge_panel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "PE Bridge"
+
+    def draw(self, context):
+        layout = self.layout
+        if EXPORT_JOB:
+            box = layout.box()
+            box.label(text=EXPORT_JOB.stage + "模型", icon='EXPORT')
+            box.progress(factor=EXPORT_JOB.fraction, type='BAR', text="%.0f%%" % (EXPORT_JOB.fraction*100))
+            box.label(text=EXPORT_JOB.label)
+            row = box.row()
+            row.enabled = EXPORT_JOB.cancellable
+            row.operator('pe_bridge.cancel_export', icon='CANCEL')
+        layout.operator('pe_bridge.export_report', icon='TEXT')
+        col = layout.column(align=True)
+        col.enabled = EXPORT_JOB is None
+        op = col.operator("pe_bridge.export_to_pe", text="导出选中到 PE")
+        op.selected_only = True
+        op = col.operator("pe_bridge.export_to_pe", text="导出场景到 PE")
+        op.selected_only = False
+        pending_count = len(pending_import_files())
+        import_text = "导入待处理模型" if pending_count else "从 PE 导入模型"
+        col.operator("pe_bridge.import_from_pe", text=import_text)
+
+        scene = context.scene
+        cache_header = layout.row(align=True)
+        cache_header.prop(
+            scene,
+            "pevc_show_cache",
+            text="PEVC 动画缓存",
+            emboss=False,
+            icon="TRIA_DOWN" if scene.pevc_show_cache else "TRIA_RIGHT",
+        )
+        if scene.pevc_show_cache:
+            cache_box = layout.box()
+            cache_box.enabled = EXPORT_JOB is None
+            pevc.draw_controls(cache_box, context)
+        layout.separator()
+        row = layout.row(align=True)
+        status = "运行中" if listener_is_running() else "启动中/未连接"
+        row.label(text="监听状态：" + status)
+        if pending_count:
+            layout.label(text="待导入模型：%d 个" % pending_count)
+        controls = layout.column()
+        controls.enabled = EXPORT_JOB is None
+        controls.operator("pe_bridge.start_listener", text="重启监听")
+        controls.operator("pe_bridge.clean_texture_cache", text="清理贴图缓存")
+
+
+classes = (
+    PEBlenderBridgePreferences,
+    PE_OT_cancel_export,
+    PE_OT_export_report,
+    PE_OT_export_json,
+    PE_OT_import_json,
+    PE_OT_export_to_pe,
+    PE_OT_import_from_pe,
+    PE_OT_start_listener,
+    PE_OT_stop_listener,
+    PE_OT_confirm_import_pending,
+    PE_OT_import_latest_pending,
+    PE_OT_clean_texture_cache,
+    PE_PT_bridge_panel,
+)
+
+
+def register():
+    bpy.types.Scene.pevc_show_cache = bpy.props.BoolProperty(
+        name="PEVC 动画缓存",
+        description="展开或折叠 PEVC 动画缓存设置",
+        default=True,
+    )
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    pevc.register()
+    if not bpy.app.timers.is_registered(ensure_listener_timer):
+        bpy.app.timers.register(ensure_listener_timer, first_interval=1.0)
+
+
+def unregister():
+    if EXPORT_JOB is not None:
+        raise RuntimeError('请先等待当前导出结束，或取消后再禁用插件')
+    if bpy.app.timers.is_registered(ensure_listener_timer):
+        bpy.app.timers.unregister(ensure_listener_timer)
+    if bpy.app.timers.is_registered(pe_listener_poll):
+        bpy.app.timers.unregister(pe_listener_poll)
+    stop_listener_process()
+    pevc.unregister()
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+    del bpy.types.Scene.pevc_show_cache
+
+
+if __name__ == "__main__":
+    register()

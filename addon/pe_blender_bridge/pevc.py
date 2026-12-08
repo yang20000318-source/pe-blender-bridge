@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -347,6 +348,15 @@ def unique_cache_path(output_dir, object_name, used_paths=None):
     return candidate
 
 
+def clean_manifest_name(value):
+    name = os.path.basename(str(value or "").strip())
+    if not name:
+        name = "pevc_batch.pevcbatch"
+    if not name.lower().endswith(".pevcbatch"):
+        name += ".pevcbatch"
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+
+
 def export_vertex_cache_batch(
     output_dir,
     objects,
@@ -356,6 +366,7 @@ def export_vertex_cache_batch(
     convert_axis,
     cache_space="LOCAL",
     bind_frame=None,
+    manifest_name="pevc_batch.pevcbatch",
 ):
     if not objects:
         raise RuntimeError("请先选择一个或多个网格模型")
@@ -380,7 +391,7 @@ def export_vertex_cache_batch(
         results.append(result)
         manifest_items.append((obj.name, result[0]))
 
-    manifest_path = output_dir / "pevc_batch.pevcbatch"
+    manifest_path = output_dir / clean_manifest_name(manifest_name)
     with manifest_path.open("w", encoding="utf-8", newline="\n") as manifest:
         manifest.write("PEVCBATCH 1\n")
         manifest.write("fps %d\n" % max(1, int(fps)))
@@ -398,6 +409,11 @@ class PEBRIDGEVC_OT_export_batch(bpy.types.Operator):
     bl_label = "批量导出 PEVC"
     bl_options = {"REGISTER"}
     directory: StringProperty(name="PEVC 输出文件夹", subtype="DIR_PATH")
+    manifest_name: StringProperty(
+        name="批量清单文件名",
+        description="PE 中选择的批量动画清单文件名",
+        default="pevc_batch.pevcbatch",
+    )
 
     def invoke(self, context, event):
         if not selected_mesh_objects(context):
@@ -429,6 +445,7 @@ class PEBRIDGEVC_OT_export_batch(bpy.types.Operator):
                 bool(prefs.convert_axis) if prefs else True,
                 cache_space,
                 bind_frame,
+                self.manifest_name,
             )
             self.report({"INFO"}, "已导出 %d 个 PEVC；批量清单：%s" % (len(results), manifest_path))
             return {"FINISHED"}
@@ -482,7 +499,7 @@ class PEBRIDGEVC_OT_export_as(bpy.types.Operator, ExportHelper):
             return {"CANCELLED"}
 
 
-PE_PLUGIN_SHA256 = "9278fce53f82401e053189496a0feb6e60b9b949505c931b8236dd7e38c15ed4"
+PE_PLUGIN_SHA256 = "6a72edc21b78659e61e52ba9a9a9b64f33120448872f53ba9bca7a66d8fcb1f0"
 
 
 def install_pe_plugin(source, destination):

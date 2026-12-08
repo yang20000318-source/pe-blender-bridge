@@ -1,10 +1,10 @@
 # PEVC 2.4 全部调用函数
 
-适用文件：用户指定的 `pe_vertex_cache_exporter/payload/PETrimeshProbe.plu`。
+适用文件：互导插件 `payload/PETrimeshProbe.plu`。
 
-SHA-256：`9278fce53f82401e053189496a0feb6e60b9b949505c931b8236dd7e38c15ed4`。
+SHA-256：`6a72edc21b78659e61e52ba9a9a9b64f33120448872f53ba9bca7a66d8fcb1f0`。
 
-本文列出对应源码通过 `AddCmd` 注册的全部 23 个正式函数，并核对插件二进制中的函数名。旧版未注册的内部函数不属于当前可调用接口。
+本文列出对应源码通过 `AddCmd` 注册的全部 24 个正式函数。另保留 `PEVC\\_PlayBatch` 作为旧脚本兼容别名，正常使用请写 `PEVC_PlayBatch`。
 
 ## 先看这里
 
@@ -223,7 +223,25 @@ pluginCall("PETrimeshProbe", "PEVC_SetNodeLoopPair", "/scene/modules/main/model/
 pluginCall("PETrimeshProbe", "PEVC_SetNodeLoopPair", "/scene/modules/main/model/人物01|0");
 ```
 
-## 四、常见问题
+## 四、场景诊断（1 个）
+
+### 24. PEVC_DiagnoseScene：输出 PE 场景和内部网格信息
+
+用于检查逻辑节点下面包含多少个内部 TriMesh，以及每个网格的展开顶点数和三角面数。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_DiagnoseScene", 0);
+```
+
+结果同时显示在 PE 输出窗口，并写入：
+
+```text
+C:\ProgramData\PostEngineer\PETrimeshProbe.log
+```
+
+当 Blender 中只有一个模型，但 PE 内部因为顶点索引上限拆成多个 TriMesh 时，可用此函数确认拆分情况。
+
+## 五、常见问题
 
 - **不知道“设备启动”填什么**：先打开配置窗口，输入你想用的名称，选择父节点和批量清单并保存。调用时填这个名称。
 - **打开项目后没播放**：当前版本不自动绑定或播放，需要调用播放接口。
@@ -233,7 +251,7 @@ pluginCall("PETrimeshProbe", "PEVC_SetNodeLoopPair", "/scene/modules/main/model/
 - **移动项目**：带上项目内配置、`.pevcbatch` 和对应 `.pevc` 文件，保持清单内相对位置。
 - **查看失败原因**：日志位于 `C:\ProgramData\PostEngineer\PETrimeshProbe.log`。
 
-## 五、安装此版本
+## 六、安装此版本
 
 互导插件的“安装动画插件到 PE”使用随附的指定 PEVC 2.4 文件。选择包含 `PostEngineer.exe` 的 PE 根目录或其 `Plugins` 文件夹。
 

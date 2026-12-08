@@ -1,6 +1,8 @@
-# PostEngineer Blender 互导插件 1.3.1
+# PostEngineer Blender 互导插件 1.3.2
 
-这个插件用于 Blender 和 PostEngineer 之间互导模型、层级、坐标、UV、平滑法线和常用 PBR 贴图。
+这个插件用于 Blender 和 PostEngineer 之间互导模型、层级、坐标、UV、平滑法线、常用 PBR 贴图与 PEVC 顶点动画。
+
+1.3.2 更新：PEVC 动画缓存区域支持折叠；批量导出时可自行命名 `.pevcbatch` 清单；内置最新版 PE 动画插件；PE 菜单改为中文“PEVC / 动画配置”；修复动画配置窗口在视图刷新时自动关闭；支持 PE 自动把一个逻辑模型拆成多个内部 TriMesh 的绑定。
 
 1.3.0 集成 PEVC 导出器与 PEVC 2.4 安装功能。单模型选择文件位置，多模型选择输出目录；移除旧“导出选中动画到 PE”入口。无需再启用独立 PE Vertex Cache Exporter。
 
@@ -26,7 +28,7 @@
 
 先用模型互导将绑定参考帧的静态模型送入 PE，然后导出 PEVC 顶点动画。
 在 PE Bridge 的“PEVC 动画缓存”区域，单模型点击“导出 PEVC 文件…”选择文件名和位置；
-多模型点击“批量导出 PEVC（选择文件夹）…”选择输出文件夹，生成每个模型的 `.pevc` 和 `pevc_batch.pevcbatch`。
+多模型点击“批量导出 PEVC（选择文件夹）…”选择输出文件夹，并在导出选项中填写批量清单文件名，生成每个模型的 `.pevc` 和自定义名称的 `.pevcbatch`。
 只有一个模型也可以使用批量导出，以便在 PE 动画配置中选择清单。
 
 推荐局部空间、导出第一帧、启用轴转换。静态模型姿态应与绑定参考帧对应，名称保持一致，动画过程中顶点数量和三角面拓扑必须不变。
@@ -43,7 +45,7 @@
 ## 安装方式
 
 本机 Blender 4.3 和 5.2 已同步更新，保存工作并重启 Blender 后生效。
-在偏好设置中启用 `PostEngineer Bridge`，确认版本为 `1.3.1`。
+在偏好设置中启用 `PostEngineer Bridge`，确认版本为 `1.3.2`。
 独立的 `PE Vertex Cache Exporter` 可以取消勾选；集成版不依赖它。
 
 手动部署时需复制完整插件文件及依赖，将开发主体 `pe_blender_bridge_addon.py` 命名为 `__init__.py`；
@@ -72,7 +74,8 @@
 - `导出选中到 PE`：导出当前选中的网格物体。
 - `导出场景到 PE`：导出当前场景里的网格物体。
 - `导出 PEVC 文件…`：单模型选择 `.pevc` 文件名和保存位置。
-- `批量导出 PEVC（选择文件夹）…`：选定目录后生成缓存及批量清单。
+- `PEVC 动画缓存`：点击标题左侧三角形可展开或折叠。
+- `批量导出 PEVC（选择文件夹）…`：选定目录后生成缓存及批量清单；可自行填写清单文件名，例如 `run.pevcbatch`。
 - `安装动画插件到 PE…`：选择 PE 根目录；实际尝试替换文件，不按进程名拦截。覆盖前备份，文件被占用时保留旧版并提示。
 - `从 PE 导入模型`：主动向 PE 请求模型数据。
 - `重启监听`：监听异常时手动重启。
@@ -80,12 +83,12 @@
 
 ## PE 侧播放动画
 
-打开并保存 PE 项目，进入 `PEVC / Animation profiles`：
+打开并保存 PE 项目，进入 `PEVC / 动画配置`：
 
 1. 输入动画名称，例如“设备启动”。
 2. 选择动画模型的公共父节点，点击“使用选中”。
 3. 选择导出的 `pevc_batch.pevcbatch`，点击“保存配置”。
-4. 点击“播放”，自动绑定并播放。
+4. 点击“播放”，自动绑定并播放。窗口在普通视图刷新、模型选择变化时会保持打开。
 
 行为图每个过程节点只放一条单行调用：
 
@@ -155,4 +158,27 @@ Blender 材质建议这样连接：
 - 旧版本已经产生的重复贴图，可以在插件面板点击 `清理贴图缓存` 删除。
 - 移动安装位置时，请保持 `__init__.py`、`PEBlenderBridge_v5.exe`、`DH.dll` 在同一个插件文件夹里。
 
-1.3.1：安装固定使用指定 PEVC 2.4 文件，移除进程名拦截。同版跳过；临时文件校验后备份并替换，锁定或权限不足时保留旧版。全部函数见 PEVC_2.4_全部调用函数.md。
+## PE 函数调用速查
+
+行为图“执行程序/过程”节点每次填写一条调用。完整参数与示例见同目录的 `PEVC_2.4_全部调用函数.md`。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_ShowProfiles", 0);
+pluginCall("PETrimeshProbe", "PEVC_PlayProfile", "设备启动");
+pluginCall("PETrimeshProbe", "PEVC_PauseProfile", "设备启动");
+pluginCall("PETrimeshProbe", "PEVC_StopProfile", "设备启动");
+pluginCall("PETrimeshProbe", "PEVC_UnloadProfile", "设备启动");
+
+pluginCall("PETrimeshProbe", "PEVC_PlayBatch", 0);
+pluginCall("PETrimeshProbe", "PEVC_PauseBatch", 0);
+pluginCall("PETrimeshProbe", "PEVC_StopBatchPlayback", 0);
+pluginCall("PETrimeshProbe", "PEVC_UnloadBatch", 0);
+
+pluginCall("PETrimeshProbe", "PEVC_DiagnoseScene", 0);
+```
+
+诊断日志：`C:\ProgramData\PostEngineer\PETrimeshProbe.log`。
+
+1.3.1：安装固定使用指定 PEVC 2.4 文件，移除进程名拦截。同版跳过；临时文件校验后备份并替换，锁定或权限不足时保留旧版。
+
+1.3.2：更新内置 PE 插件、动画配置窗口、中文菜单、批量清单命名与 PEVC 折叠界面。全部函数见 `PEVC_2.4_全部调用函数.md`。
