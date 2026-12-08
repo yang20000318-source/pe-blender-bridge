@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (2, 0, 1),
+    "version": (2, 0, 4),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1914,6 +1914,28 @@ def import_native_package(path):
     return drain_native_steps(import_native_steps(path))
 
 
+def windows_boot_cutoff_ns():
+    if os.name != 'nt':
+        return None
+    import ctypes
+    uptime = ctypes.WinDLL('kernel32').GetTickCount64
+    uptime.argtypes = []
+    uptime.restype = ctypes.c_ulonglong
+    # Allow a small margin around boot so a fresh offer is never aged out by tick granularity.
+    return time.time_ns() - uptime() * 1_000_000 - 2_000_000_000
+
+
+def archive_stale_native_offer(path):
+    # Keep old offers recoverable, but outside the watched directory.
+    archive = path.parent / 'previous_sessions'
+    archive.mkdir(exist_ok=True)
+    try:
+        path.rename(archive / path.name)
+    except FileExistsError:
+        from uuid import uuid4
+        path.rename(archive / f'{path.stem}_{uuid4().hex}{path.suffix}')
+
+
 def native_inbox_files():
     import re
     local = os.environ.get('LOCALAPPDATA')
@@ -1922,10 +1944,21 @@ def native_inbox_files():
     inbox = Path(local) / 'PEBlenderNativeInbox'
     pattern = re.compile(r'PEToBlender_\{[0-9a-fA-F-]{36}\}\.penb')
     files = []
+    cutoff = windows_boot_cutoff_ns()
     for path in inbox.glob('PEToBlender_*.penb'):
         try:
             if pattern.fullmatch(path.name) and not path.is_symlink() and path.is_file():
-                files.append((path.stat().st_mtime_ns, path))
+                stat = path.stat()
+                # The publisher creates a fresh file and atomically renames it into this inbox.
+                # On Windows st_ctime_ns is a creation-time fallback for older Blender Python.
+                created = getattr(stat, 'st_birthtime_ns', stat.st_ctime_ns)
+                if cutoff is not None and max(stat.st_mtime_ns, created) < cutoff:
+                    try:
+                        archive_stale_native_offer(path)
+                    except OSError:
+                        pass  # Still exclude it if another Blender instance moved it or it is locked.
+                    continue
+                files.append((stat.st_mtime_ns, path))
         except OSError:
             continue
     return [path for _, path in sorted(files)]
@@ -2047,21 +2080,40 @@ def reset_native_dialog_on_load(_dummy):
     NATIVE_DIALOG_ACTIVE = False
 
 
-def pe_is_running():
-    import csv
+def pe_is_running(executable):
     if os.name != 'nt':
         raise RuntimeError('PE 原生插件仅支持 Windows 版 PE')
-    tasklist = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'tasklist.exe'
+    powershell = (Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' /
+                  'WindowsPowerShell' / 'v1.0' / 'powershell.exe')
+    script = (
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "$rows=@(Get-CimInstance Win32_Process -Filter \"Name='PostEngineer.exe'\" | "
+        "Select-Object ProcessId,ExecutablePath); ConvertTo-Json -InputObject $rows -Compress"
+    )
     try:
         result = subprocess.run(
-            [str(tasklist), '/NH', '/FO', 'CSV', '/FI', 'IMAGENAME eq PostEngineer.exe'],
-            capture_output=True, text=True, errors='replace', check=True, timeout=5,
+            [str(powershell), '-NoProfile', '-NonInteractive', '-Command', script],
+            capture_output=True, encoding='utf-8', check=True, timeout=10,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-    except (subprocess.SubprocessError, OSError) as exc:
-        raise RuntimeError('无法确认 PE 是否已退出，未替换插件') from exc
-    return any(row and row[0].casefold() == 'postengineer.exe'
-               for row in csv.reader(result.stdout.splitlines()))
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list):
+            raise ValueError('expected process list')
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        raise RuntimeError('无法读取 PE 进程状态，未替换插件。请检查 Windows 进程查询是否可用。') from exc
+    target = os.path.normcase(str(executable.resolve()))
+    unknown = []
+    for row in rows:
+        running_path = row.get('ExecutablePath')
+        if not running_path:
+            unknown.append(str(row.get('ProcessId', '?')))
+            continue
+        if os.path.normcase(str(Path(running_path).resolve())) == target:
+            return True
+    if unknown:
+        raise RuntimeError('发现 PE 进程（PID：' + ', '.join(unknown) +
+                           '），但无法读取安装路径。未替换插件，请在任务管理器检查是否有后台 PE。')
+    return False
 
 
 def install_native_pe_plugin(install_dir):
@@ -2075,8 +2127,8 @@ def install_native_pe_plugin(install_dir):
         raise RuntimeError('安装包内的 PE 互导插件缺失或校验失败，请重新安装 Blender 互导插件')
     if destination.is_file() and hashlib.sha256(destination.read_bytes()).hexdigest() == NATIVE_PLUGIN_SHA256:
         return False
-    if pe_is_running():
-        raise RuntimeError('请先保存工程并退出 PE，再安装互导插件')
+    if pe_is_running(plugins.parent / 'PostEngineer.exe'):
+        raise RuntimeError('所选目录的 PE 仍在运行。请先保存工程并退出该 PE，再安装互导插件。')
     plugins.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix='.penative_install_', suffix='.tmp', dir=plugins)
     os.close(fd)
@@ -2089,7 +2141,12 @@ def install_native_pe_plugin(install_dir):
             from datetime import datetime
             stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
             shutil.copyfile(destination, destination.with_name(f'{filename}.backup_{stamp}'))
-        os.replace(staged, destination)
+        try:
+            os.replace(staged, destination)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) in (32, 33):
+                raise RuntimeError(f'插件文件正被占用，未替换：{destination}') from exc
+            raise
     finally:
         staged.unlink(missing_ok=True)
     return True
@@ -2112,7 +2169,7 @@ class PE_OT_install_native_plugin(bpy.types.Operator):
                 raise RuntimeError('请选择 PE 安装目录')
             changed = install_native_pe_plugin(Path(bpy.path.abspath(self.directory)).resolve())
         except OSError as exc:
-            self.report({'ERROR'}, f'无法安装 PE 互导插件。请确认 PE 已退出并检查目录权限：{exc}')
+            self.report({'ERROR'}, f'无法写入 PE 插件目录，请检查写入权限或文件是否被占用：{exc}')
             return {'CANCELLED'}
         except RuntimeError as exc:
             self.report({'ERROR'}, str(exc))
