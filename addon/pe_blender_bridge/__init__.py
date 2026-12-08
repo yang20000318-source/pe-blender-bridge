@@ -1761,7 +1761,7 @@ def native_nodes(context, comparison=False):
 NATIVE_PROGRESS = None
 NATIVE_DIALOG_ACTIVE = False
 NATIVE_PROMPTED = set()
-NATIVE_PLUGIN_SHA256 = 'c8b75918b8f5a877b2e0b328791c56d29d5d91cdd93fbe3dbc92adb4a8c3df45'
+NATIVE_PLUGIN_SHA256 = '8836b4e308d0508c880519ac67465321c5dcf1cf454b3a2ccb04f5f5fa97efe7'
 
 
 class NativeProgressMixin:
