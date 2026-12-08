@@ -2,7 +2,7 @@
 
 适用文件：互导插件 `payload/PETrimeshProbe.plu`。
 
-SHA-256：`6a72edc21b78659e61e52ba9a9a9b64f33120448872f53ba9bca7a66d8fcb1f0`。
+SHA-256：`a7dabf282324d7d6625c7813c6fde21c793e50083e4ddad0a3efa5f9b4cf43ca`。
 
 本文列出对应源码通过 `AddCmd` 注册的全部 24 个正式函数。另保留 `PEVC\\_PlayBatch` 作为旧脚本兼容别名，正常使用请写 `PEVC_PlayBatch`。
 

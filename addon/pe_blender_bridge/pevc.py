@@ -499,7 +499,7 @@ class PEBRIDGEVC_OT_export_as(bpy.types.Operator, ExportHelper):
             return {"CANCELLED"}
 
 
-PE_PLUGIN_SHA256 = "6a72edc21b78659e61e52ba9a9a9b64f33120448872f53ba9bca7a66d8fcb1f0"
+PE_PLUGIN_SHA256 = "a7dabf282324d7d6625c7813c6fde21c793e50083e4ddad0a3efa5f9b4cf43ca"
 
 
 def install_pe_plugin(source, destination):

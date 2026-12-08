@@ -1,8 +1,8 @@
-# PostEngineer Blender 互导插件 1.3.2
+# PostEngineer Blender 互导插件 1.3.3
 
 这个插件用于 Blender 和 PostEngineer 之间互导模型、层级、坐标、UV、平滑法线、常用 PBR 贴图与 PEVC 顶点动画。
 
-1.3.2 更新：PEVC 动画缓存区域支持折叠；批量导出时可自行命名 `.pevcbatch` 清单；内置最新版 PE 动画插件；PE 菜单改为中文“PEVC / 动画配置”；修复动画配置窗口在视图刷新时自动关闭；支持 PE 自动把一个逻辑模型拆成多个内部 TriMesh 的绑定。
+1.3.3 更新：动画配置窗口只在用户关闭或插件卸载时关闭；修复切换不同缓存时已计算坐标变换却未应用到绝对顶点的问题。继续包含 1.3.2 的 PEVC 折叠面板、自定义 `.pevcbatch` 名称、中文菜单与多 TriMesh 绑定。
 
 1.3.0 集成 PEVC 导出器与 PEVC 2.4 安装功能。单模型选择文件位置，多模型选择输出目录；移除旧“导出选中动画到 PE”入口。无需再启用独立 PE Vertex Cache Exporter。
 
@@ -45,7 +45,7 @@
 ## 安装方式
 
 本机 Blender 4.3 和 5.2 已同步更新，保存工作并重启 Blender 后生效。
-在偏好设置中启用 `PostEngineer Bridge`，确认版本为 `1.3.2`。
+在偏好设置中启用 `PostEngineer Bridge`，确认版本为 `1.3.3`。
 独立的 `PE Vertex Cache Exporter` 可以取消勾选；集成版不依赖它。
 
 手动部署时需复制完整插件文件及依赖，将开发主体 `pe_blender_bridge_addon.py` 命名为 `__init__.py`；
@@ -182,3 +182,5 @@ pluginCall("PETrimeshProbe", "PEVC_DiagnoseScene", 0);
 1.3.1：安装固定使用指定 PEVC 2.4 文件，移除进程名拦截。同版跳过；临时文件校验后备份并替换，锁定或权限不足时保留旧版。
 
 1.3.2：更新内置 PE 插件、动画配置窗口、中文菜单、批量清单命名与 PEVC 折叠界面。全部函数见 `PEVC_2.4_全部调用函数.md`。
+
+1.3.3：修复配置窗口自动关闭，以及不同动画缓存切换时局部网格方向错误。
