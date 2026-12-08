@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through DH.dll",
@@ -753,12 +753,48 @@ def apply_import_normals(mesh, normals):
     mesh.update()
 
 
+def split_mesh_for_blender52_normals(mesh_data):
+    vertices = mesh_data.get("vertices", [])
+    faces = mesh_data.get("faces", [])
+    normals = mesh_data.get("normals", [])
+    loop_count = sum(len(face) for face in faces)
+    if not vertices or not faces or len(normals) != loop_count:
+        return mesh_data, None
+
+    split_vertices = []
+    split_faces = []
+    vertex_normals = []
+    loop_index = 0
+    for face in faces:
+        split_face = []
+        for vertex_index in face:
+            if vertex_index < 0 or vertex_index >= len(vertices):
+                loop_index += 1
+                continue
+            split_face.append(len(split_vertices))
+            split_vertices.append(vertices[vertex_index])
+            vertex_normals.append(normalized_normal(normals[loop_index]))
+            loop_index += 1
+        if len(split_face) >= 3:
+            split_faces.append(split_face)
+
+    split_data = dict(mesh_data)
+    split_data["vertices"] = split_vertices
+    split_data["faces"] = split_faces
+    split_data["normals"] = []
+    return split_data, vertex_normals
+
+
 def import_scene_dict(scene_data):
     created = []
     for node in scene_data.get("nodes", []):
         mesh_data = node.get("mesh")
         if not mesh_data:
             continue
+
+        vertex_normals = None
+        if bpy.app.version >= (5, 2, 0):
+            mesh_data, vertex_normals = split_mesh_for_blender52_normals(mesh_data)
 
         name = node.get("name") or "PE_Object"
         parent, leaf_name = ensure_parent_path(name)
@@ -778,11 +814,21 @@ def import_scene_dict(scene_data):
             if index < len(mesh.polygons):
                 mesh.polygons[index].use_smooth = int(smooth_group) != 0
 
-        try:
-            apply_import_normals(mesh, mesh_data.get("normals", []))
-        except Exception:
-            for poly in mesh.polygons:
-                poly.use_smooth = True
+        if vertex_normals and len(vertex_normals) == len(mesh.vertices):
+            try:
+                for poly in mesh.polygons:
+                    poly.use_smooth = True
+                mesh.normals_split_custom_set_from_vertices(vertex_normals)
+                mesh.update()
+            except Exception:
+                for poly in mesh.polygons:
+                    poly.use_smooth = True
+        else:
+            try:
+                apply_import_normals(mesh, mesh_data.get("normals", []))
+            except Exception:
+                for poly in mesh.polygons:
+                    poly.use_smooth = True
 
         for uv_layer_data in mesh_data.get("uv_layers", []):
             uv_layer = mesh.uv_layers.new(name=uv_layer_data.get("name") or "UVMap")

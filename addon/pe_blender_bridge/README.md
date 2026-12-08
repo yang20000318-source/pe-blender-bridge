@@ -1,11 +1,11 @@
-# PostEngineer Blender 互导插件 1.0
+# PostEngineer Blender 互导插件 1.1.0
 
 这个插件用于 Blender 和 PostEngineer 之间互导模型、层级、坐标、UV、平滑法线和常用 PBR 贴图。
 
 ## 文件说明
 
 - `pe_blender_bridge_addon.py`：Blender 插件主体。
-- `PEBlenderBridge_v5.exe`：当前稳定桥接程序，负责调用 `DH.dll` 与 PostEngineer 通信。
+- `PEBlenderBridge_v5.exe`：当前稳定桥接程序，负责调用 `DH.dll` 与 PostEngineer 通信。这里的 `v5` 是桥接程序内部文件名，不是插件版本号。
 - `DH.dll`：PostEngineer/3ds Max 互导同系的数据与通信库。插件包内已带一份，通常不需要手动设置路径。
 - `README.md`：本使用教程。
 
@@ -15,7 +15,7 @@
 
 1. 打开 Blender。
 2. 进入 `编辑 > 偏好设置 > 插件`。
-3. 点击右上角的安装按钮，选择 `PE_Blender_Bridge_1.0.zip`。
+3. 点击右上角的安装按钮，选择 `PE_Blender_Bridge_1.1.0.zip`。
 4. 搜索 `PostEngineer Bridge` 并勾选启用。
 5. 重启 Blender，或者禁用再启用一次插件。
 
@@ -104,8 +104,9 @@ Blender 材质建议这样连接：
 - 贴图缓存采用固定 hash 文件名，同一张源贴图重复导出会复用同一个缓存文件，不会继续生成 `_001/_002` 这类递增副本。
 - 旧版本已经产生的重复贴图，可以在插件面板点击 `清理贴图缓存` 删除。
 - 如果要移动安装位置，请保持 `__init__.py`、`PEBlenderBridge_v5.exe`、`DH.dll` 在同一个插件文件夹里。
+- 当前插件版本是 `1.1.0`，桥接程序文件名仍为 `PEBlenderBridge_v5.exe`。
 
 ## Blender 5.2 说明
 
-- 在 Blender 5.2 上，导入时会保留自定义法线，但会改用更稳定的顶点自定义法线写入方式，以规避 mesh.normals_split_custom_set() 相关崩溃。
-- 5.2 仍建议先用 1.0 包测试一轮导入和导出。
+- 在 Blender 5.2 上，导入时会按面角拆分顶点，并写入自定义顶点法线，用来保留硬边和面角法线，同时规避 mesh.normals_split_custom_set() 相关崩溃。
+- 5.2 仍建议先用 1.1.0 包测试一轮导入和导出。
