@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 9),
+    "version": (1, 3, 10),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -475,7 +475,7 @@ def export_material(material):
     }
 
 
-def export_object(obj, depsgraph, geometry_only=False):
+def export_object(obj, depsgraph, geometry_only=False, native_materials=False):
     obj_eval = obj.evaluated_get(depsgraph)
     mesh = obj_eval.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
     try:
@@ -538,6 +538,7 @@ def export_object(obj, depsgraph, geometry_only=False):
                 "smooth_groups": smooth_groups,
             },
             "material": None if geometry_only else export_material(material),
+            **({"native_slots": [slot.material for slot in obj_eval.material_slots]} if native_materials else {}),
         }
     finally:
         obj_eval.to_mesh_clear()
@@ -1165,8 +1166,10 @@ def create_material(data):
                 material.node_tree.links.new(base_node.outputs["Color"], bsdf.inputs["Base Color"])
 
     if opacity < 1.0:
-        material.blend_method = "BLEND"
-        material.use_screen_refraction = True
+        if hasattr(material, "surface_render_method"):
+            material.surface_render_method = "BLENDED"
+        elif hasattr(material, "blend_method"):
+            material.blend_method = "BLEND"
 
     return material
 
@@ -1642,6 +1645,120 @@ class PE_OT_import_json(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+def native_nodes(context):
+    depsgraph = context.evaluated_depsgraph_get()
+    nodes, materials = [], {}
+    session = ModelTextureSession()
+
+    def material_data(mat):
+        if mat is None:
+            return None
+        key = mat.as_pointer()
+        if key not in materials:
+            bsdf = find_principled_bsdf(mat)
+            rgba = list(mat.diffuse_color)
+            if bsdf:
+                rgba = list(bsdf.inputs['Base Color'].default_value)
+                rgba[3] = bsdf.inputs['Alpha'].default_value
+            if not all(math.isfinite(c) for c in rgba):
+                raise ValueError(mat.name + '：材质颜色异常')
+            data = {'name': mat.name, 'rgba': [max(0, min(1, c)) for c in rgba]}
+            for channel, tex in find_material_textures(mat).items():
+                if tex and tex.get('filename'):
+                    data[channel] = str(Path(tex['filename']).resolve())
+            materials[key] = data
+        return materials[key]
+
+    token = _MODEL_TEXTURE_SESSION.set(session)
+    try:
+        for obj in context.selected_objects:
+            if obj.type != 'MESH':
+                continue
+            node = export_object(obj, depsgraph, geometry_only=True, native_materials=True)
+            slots = node.pop('native_slots')
+            mesh = node['mesh']
+            groups = {}
+            for index, slot_id in enumerate(mesh['material_ids']):
+                groups.setdefault(slot_id if 0 < slot_id <= len(slots) else 0, []).append(index)
+            if len(groups) <= 1:
+                slot_id = next(iter(groups), 0)
+                node['material'] = material_data(slots[slot_id - 1]) if slot_id else None
+                nodes.append(node)
+                continue
+            for slot_id, indices in groups.items():
+                lookup, vertices, faces = {}, [], []
+                for fi in indices:
+                    face = []
+                    for vi in mesh['faces'][fi]:
+                        if vi not in lookup:
+                            lookup[vi] = len(vertices)
+                            vertices.append(mesh['vertices'][vi])
+                        face.append(lookup[vi])
+                    faces.append(face)
+                uv = mesh['uv_layers'][:1]
+                nodes.append(dict(node, name=node['name'] + '_Mat%02d' % slot_id,
+                                  material=material_data(slots[slot_id - 1]) if slot_id else None,
+                                  mesh={'vertices': vertices, 'faces': faces,
+                                        'normals': [n for i in indices for n in mesh['normals'][3*i:3*i+3]],
+                                        'uv_layers': [dict(uv[0], faces=[uv[0]['faces'][i] for i in indices])] if uv else []}))
+    finally:
+        _MODEL_TEXTURE_SESSION.reset(token)
+        session.clear()
+    return nodes
+
+
+class PE_OT_send_native(bpy.types.Operator):
+    bl_idname = 'pe_bridge.send_native'
+    bl_label = '导出选中到 PE'
+    bl_description = '发送到 PE 原生桥接，在 PE 确认后才导入'
+
+    def execute(self, context):
+        path = None
+        keep = False
+        try:
+            import ctypes
+            from ctypes import wintypes as W
+            import uuid
+            ui = ctypes.WinDLL('user32', use_last_error=True)
+            receiver = 'PENativeBridgeConfirmReceiver_2'
+            title = 'PE Native Bridge Confirm'
+            ui.FindWindowExW.argtypes = (W.HWND, W.HWND, W.LPCWSTR, W.LPCWSTR)
+            ui.FindWindowExW.restype = W.HWND
+            hwnd = ui.FindWindowExW(None, None, receiver, title)
+            if not hwnd:
+                raise RuntimeError('未找到新版 PE 原生桥接。请替换 PENativeBridge.plu 并重启 PE。')
+            if ui.FindWindowExW(None, hwnd, receiver, title):
+                raise RuntimeError('检测到多个 PE 原生桥接窗口，请只保留一个目标 PE。')
+            class CopyData(ctypes.Structure):
+                _fields_ = [('id', ctypes.c_size_t), ('size', W.DWORD), ('data', ctypes.c_void_p)]
+            node_data = native_nodes(context)
+            path = Path(tempfile.gettempdir()) / ('PENativeOffer_' + uuid.uuid4().hex + '.penb')
+            with path.open('xb') as handle:
+                penb.write_package(handle, node_data)
+            text = ctypes.create_unicode_buffer(str(path))
+            message = CopyData(0x50454E32, ctypes.sizeof(text), ctypes.addressof(text))
+            result = ctypes.c_size_t()
+            send = ui.SendMessageTimeoutW
+            send.argtypes = (W.HWND, W.UINT, W.WPARAM, ctypes.POINTER(CopyData), W.UINT, W.UINT, ctypes.POINTER(ctypes.c_size_t))
+            send.restype = ctypes.c_ssize_t
+            if not send(hwnd, 0x004A, 0, ctypes.byref(message), 0x22, 2000, ctypes.byref(result)):
+                keep = True  # delivery may race the timeout; PE owns cleanup if it received the file
+                raise RuntimeError('PE 未确认收到请求，请切换到 PE 检查是否弹窗，或确认两边权限级别相同。')
+            if result.value == 2:
+                raise RuntimeError('PE 还有一次导入请求等待处理，请先完成或取消。')
+            if result.value != 1:
+                raise RuntimeError('PE 没有接受网格包，请检查两边临时目录是否一致。')
+            keep = True
+            self.report({'INFO'}, '已发送到 PE，请在 PE 窗口确认是否导入')
+            return {'FINISHED'}
+        except (OSError, ValueError, RuntimeError, OverflowError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        finally:
+            if path is not None and not keep:
+                path.unlink(missing_ok=True)
+
+
 class PE_OT_export_penb(bpy.types.Operator, ExportHelper):
     bl_idname = "pe_bridge.export_penb"
     bl_label = "导出选中为 PE 网格包"
@@ -1652,9 +1769,7 @@ class PE_OT_export_penb(bpy.types.Operator, ExportHelper):
         path = Path(self.filepath)
         staged = None
         try:
-            depsgraph = context.evaluated_depsgraph_get()
-            nodes = [export_object(obj, depsgraph, geometry_only=True)
-                     for obj in context.selected_objects if obj.type == 'MESH']
+            nodes = native_nodes(context)
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
                 staged = Path(handle.name)
                 penb.write_package(handle, nodes)
@@ -1678,6 +1793,12 @@ class PE_OT_import_penb(bpy.types.Operator, ImportHelper):
     def execute(self, context):
         try:
             nodes = list(penb.iter_nodes(self.filepath))
+            for node in nodes:
+                if node.get('material'):
+                    raw = node['material']
+                    node['material'] = dict(name=raw['name'], diffuse=argb_from_rgba(raw['rgba']),
+                                            opacity=raw['rgba'][3],
+                                            **{key: {'filename': raw[key]} for key in penb.TEXTURE_KEYS if raw.get(key)})
             created = import_scene_dict({"nodes": nodes})
             self.report({"INFO"}, "已导入 %d 个静态网格" % len(created))
             return {"FINISHED"}
@@ -1828,6 +1949,7 @@ class PE_PT_bridge_panel(bpy.types.Panel):
         native = layout.column(align=True)
         native.enabled = EXPORT_JOB is None
         native.label(text="原生静态网格测试（无 DH）")
+        native.operator("pe_bridge.send_native", icon="EXPORT")
         native.operator("pe_bridge.export_penb", icon="EXPORT")
         native.operator("pe_bridge.import_penb", icon="IMPORT")
         prefs = addon_prefs()
@@ -1877,6 +1999,7 @@ classes = (
     PE_OT_export_report,
     PE_OT_export_json,
     PE_OT_import_json,
+    PE_OT_send_native,
     PE_OT_export_penb,
     PE_OT_import_penb,
     PE_OT_export_to_pe,

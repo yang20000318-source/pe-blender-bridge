@@ -1,4 +1,4 @@
-> **1.3.9 原生网格测试版：** 默认使用 `.penb` 文件交换，DH 互导及监听需显式启用。PE 端将本包 `payload/PENativeBridge.plu` 安装到测试用 PE 的 `Plugins` 目录（先关闭测试 PE 并备份旧原型），重启后使用「PE原生互导」菜单。原生模式仅交换静态三角网格、对象名、世界变换、法线及第一套 UV；不传输材质、贴图、完整层级、实例和动画绑定。Blender 5.2 导入不再按面角全量拆点。PEVC 仍是 2.5.11。下面的 1.3.8 说明用于 PEVC 和旧 DH 通道。
+> **1.3.10 原生测试版：** 关闭 PE 后备份并替换其 `Plugins/PENativeBridge.plu` 为本包 `payload/PENativeBridge.plu`，然后重启两端。Blender 选中网格 → PE Bridge →「导出选中到 PE」，在 PE 点「是」才导入。支持基础色、材质槽分件、第一套 UV 的常用贴图；反向暂只回读基础色。手动 PENB 和旧 DH 回退均保留。下文 1.3.8 说明用于 PEVC 和旧 DH 通道。
 
 # PostEngineer Blender 互导插件 1.3.8
 
