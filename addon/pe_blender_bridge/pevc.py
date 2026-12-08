@@ -532,7 +532,22 @@ class PEBRIDGEVC_OT_export_batch(bpy.types.Operator, ExportHelper):
 
 
 
-PE_PLUGIN_SHA256 = '633b60946bbd3b484df656a3fbdb5810cc4ea9da0cc214be1dc129242862e8dd'
+PE_PLUGIN_SHA256 = '1d32a307292496c6d0b218226d13ebb8999b0cf2b81c87d70a1d0f4bd3df788e'
+
+
+def pe_plugin_destination(plugins_dir):
+    """Preserve pluginCall's first argument when updating an existing install."""
+    if plugins_dir.is_dir():
+        candidates = sorted(
+            p for p in plugins_dir.iterdir()
+            if p.is_file() and re.fullmatch(r"PETrimeshProbe(?:_[0-9]+(?:\.[0-9]+)*)?\.plu", p.name, re.IGNORECASE)
+        )
+        if len(candidates) > 1:
+            raise RuntimeError("发现多个已启用的 PEVC 插件：" + "、".join(p.name for p in candidates)
+                               + "。请关闭 PE，将不用的版本移出 Plugins，保留行为图调用的版本后再安装。")
+        if candidates:
+            return candidates[0]
+    return plugins_dir / "PETrimeshProbe.plu"
 
 
 def install_pe_plugin(source, destination):
@@ -541,7 +556,7 @@ def install_pe_plugin(source, destination):
     destination = Path(destination)
     expected = hashlib.sha256(source.read_bytes()).hexdigest()
     if expected != PE_PLUGIN_SHA256:
-        raise RuntimeError("安装源与指定的 PEVC 二进制版 版本不一致，请恢复随插件附带的文件")
+        raise RuntimeError("安装源与指定的 PEVC 2.5.11 版本不一致，请恢复随插件附带的文件")
     if destination.is_file() and hashlib.sha256(destination.read_bytes()).hexdigest() == expected:
         return False
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -599,9 +614,10 @@ class PEBRIDGEVC_OT_install_plugin(bpy.types.Operator):
                 plugins_dir = install_dir / "Plugins"
             if not (plugins_dir.parent / "PostEngineer.exe").is_file():
                 raise RuntimeError("请选择包含 PostEngineer.exe 的 PE 根目录，或其 Plugins 文件夹")
-            destination = plugins_dir / "PETrimeshProbe.plu"
+            destination = pe_plugin_destination(plugins_dir)
             changed = install_pe_plugin(source, destination)
-            message = "PE 动画插件已安装，重启 PE 后生效" if changed else "该目录已安装指定的 PEVC 二进制版，无需替换"
+            message = (f"PEVC 2.5.11 已安装：{destination.name}；重新打开 PE 后生效" if changed
+                       else f"{destination.name} 已是 PEVC 2.5.11，无需替换")
             self.report({"INFO"}, message)
             return {"FINISHED"}
         except Exception as exc:

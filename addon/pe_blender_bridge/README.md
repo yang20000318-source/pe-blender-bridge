@@ -1,6 +1,6 @@
-# PostEngineer Blender 互导插件 1.3.7 原生桥接测试版
+# PostEngineer Blender 互导插件 1.3.8
 
-1.3.7：Blender 到 PE 的静态模型导出优先使用 `PENativeBridgeHost.exe` 与 PE 端 `PENativeBridge.plu`，不再经过 `DH.dll`。当前原生链路支持对象名称、网格、面角法线、第一套 UV 和世界矩阵；材质贴图、完整层级以及 PE 到 Blender 仍由原 DH 链路保留并将在后续迁移。缺少原生桥接程序时自动回退 1.3.6 的 DH 导出。
+1.3.8 集成 PEVC 2.5.11 测试版：PE 0916 行为图调试窗口播放时可识别运行视图，并记录计时器启动与首帧诊断。模型互导和 PEVC 仍集成在同一个插件里。
 
 1.3.6 修复：PE 模型导入/导出完成后解除本次事件回调，避免旧场景和网格缓存被 PE 长期保留。
 
@@ -44,16 +44,17 @@ PEVC 只保留“导出 PEVC…”一个入口，选中一个或多个网格均�
 - `PEBlenderBridge_v5.exe`：当前稳定桥接程序，负责调用 `DH.dll` 与 PostEngineer 通信。这里的 `v5` 是桥接程序内部文件名，不是插件版本号。
 - `DH.dll`：PostEngineer/3ds Max 互导同系的数据与通信库。插件包内已带一份，通常不需要手动设置 3ds Max 里的 DLL 路径。
 - `pevc.py`：集成的二进制 PEVC 导出与安装功能。
-- `payload/PETrimeshProbe.plu`：PEVC 2.5 动画插件，包含二进制读取与缓存优化。
+- `payload/PETrimeshProbe.plu`：PEVC 2.5.11 动画插件，包含二进制读取与缓存优化。
 - `README.md`：本使用教程。
 
 ## 安装方式
 
-1. 保存工作，在 Blender 偏好设置中通过“从磁盘安装/安装…”选择 `PE_Blender_Bridge_1.3.5.zip`，更新完整互导插件，然后重启 Blender，确认版本 `1.3.5`。
-2. 展开“PEVC 动画缓存”，点击“安装动画插件到 PE…”，选择 PE 安装根目录或 Plugins。包内安装源已更新为 PETrimeshProbe 2.5。
+1. 保存工作，在 Blender 偏好设置中通过“从磁盘安装/安装…”选择 `PE_Blender_Bridge_1.3.8.zip`，更新完整互导插件，然后重启 Blender，确认版本 `1.3.8`。
+2. 展开“PEVC 动画缓存”，点击“安装动画插件到 PE…”，选择 PE 安装根目录或 Plugins。包内安装源为 PEVC 2.5.11。
 3. 重启 PE。若插件文件被占用，关闭 PE 后再安装。
 
-也可将单独提供的 `PETrimeshProbe_2.5.plu` 改名为 `PETrimeshProbe.plu`，备份并替换 PE/Plugins 中原文件。不要同时加载两份。
+首次安装使用 `PETrimeshProbe.plu`；已有唯一一份 `PETrimeshProbe*.plu` 时，安装器沿用原文件名，行为图无需改名。如果有多份，关闭 PE 后将不用的文件移出 Plugins，再安装。
+行为图示例见 `PEVC_2.5_全部调用函数.md`。
 旧脚本函数名和动画配置调用方式不变；旧文本 `.pevc` 仍可读取。无需安装独立动画导出插件。
 
 ## 偏好设置

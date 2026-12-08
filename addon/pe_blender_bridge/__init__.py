@@ -1,10 +1,10 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 7),
+    "version": (1, 3, 8),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
-    "description": "Exchange mesh scene data with PostEngineer; native PE export path with DH fallback",
+    "description": "Exchange mesh scene data between Blender and PostEngineer through DH.dll",
     "category": "Import-Export",
 }
 
@@ -57,11 +57,6 @@ def default_bridge_exe():
         if bridge.exists():
             return str(bridge)
     return str(Path(__file__).with_name("PEBlenderBridge.exe"))
-
-
-def native_export_bridge():
-    path = Path(__file__).with_name("PENativeBridgeHost.exe")
-    return str(path) if path.exists() else ""
 
 
 def candidate_dh_paths():
@@ -673,17 +668,14 @@ class ModelExportJob:
                 finally:
                     if staging and os.path.exists(staging): os.remove(staging)
                 return 'FINISHED'
-            native_bridge = native_export_bridge()
             bridge,dh = bridge_paths()
-            args = [native_bridge,'export','--input',self.path] if native_bridge else [bridge,'export','--dh',dh,'--input',self.path]
+            suppress_listener_dialogs(3600)
+            self.listener_stopped = True
+            stop_listener_process()
+            cleanup_stale_bridge_listeners()
             env = os.environ.copy(); env['PE_DH_DLL'] = dh
-            if not native_bridge:
-                suppress_listener_dialogs(3600)
-                self.listener_stopped = True
-                stop_listener_process()
-                cleanup_stale_bridge_listeners()
             self.logs = tempfile.TemporaryFile()
-            self.process = subprocess.Popen(args,
+            self.process = subprocess.Popen([bridge,'export','--dh',dh,'--input',self.path],
                 stdout=self.logs,stderr=self.logs,env=env,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
             self.label = '等待 PE · 已提交，不可取消'
@@ -1443,8 +1435,7 @@ def bridge_paths():
 def run_bridge(command, input_path=None, output_path=None):
     bridge, dh_dll = bridge_paths()
 
-    native_bridge = native_export_bridge() if command == "export" else ""
-    args = [native_bridge, command] if native_bridge else [bridge, command, "--dh", dh_dll]
+    args = [bridge, command, "--dh", dh_dll]
     if input_path:
         args.extend(["--input", input_path])
     if output_path:

@@ -1,6 +1,24 @@
 # PEVC 2.5 全部调用函数
 
-适用文件：互导插件 `payload/PETrimeshProbe.plu`。
+适用版本：互导插件 1.3.8 内置的 PEVC 2.5.11。
+
+## 行为图：初始化绑定，点击按钮播放
+
+把「初始化」接到一个「程序」图元，填下面这行。把 `Data\动画A\pevc_batch.pevcbatch` 换成你项目里的实际清单路径；Windows 路径在脚本字符串里用 `\\` 表示一个反斜杠。
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_BindBatchProject", "Data\\动画A\\pevc_batch.pevcbatch");
+```
+
+把按钮的「点击」接到另一个「程序」图元，填：
+
+```cpp
+pluginCall("PETrimeshProbe", "PEVC_PlayBatch", 0);
+```
+
+初始化只绑定并暂停；如果已经在动画配置窗口绑定，也可以只用第二行。若在动画配置里保存了名称（例如 `设备启动`），点击事件可直接调用 `pluginCall("PETrimeshProbe", "PEVC_PlayProfile", "设备启动");`，由插件按名称绑定并播放。
+
+此前通过测试版装成 `PETrimeshProbe_2.5.10.plu` 的 PE，升级后继续把上面代码的第一项写为 `PETrimeshProbe_2.5.10`。内部版本升级到 2.5.11，不影响这个名字。
 
 SHA-256：`633b60946bbd3b484df656a3fbdb5810cc4ea9da0cc214be1dc129242862e8dd`。
 
@@ -22,7 +40,7 @@ pluginCall("PETrimeshProbe", "PEVC_ClearReadCache", 0);
 ## 先看这里
 
 - 在 PE 行为图的“过程”节点中，每个节点只填写一条单行 `pluginCall`；不要复制代码框的围栏标记。
-- 插件名称固定为 `PETrimeshProbe`，不要替换。
+- 第一项填写 PE 中实际安装的 `.plu` 文件名（不含扩展名）。首次安装默认是 `PETrimeshProbe`；覆盖升级会沿用原文件名。
 - `设备启动`：在 `PEVC / Animation profiles` 窗口保存的动画配置名称，不是文件名或模型名。可替换为你自己的名称，例如 `开门`。
 - `/scene/modules/main/model/人物01`：替换为 PE 场景树中实际模型节点的完整路径。
 - `/scene/modules/main/model/1`：示例公共父节点，替换为实际父节点。
