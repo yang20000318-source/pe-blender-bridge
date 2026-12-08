@@ -1,4 +1,4 @@
-> **1.3.10 原生测试版：** 关闭 PE 后备份并替换其 `Plugins/PENativeBridge.plu` 为本包 `payload/PENativeBridge.plu`，然后重启两端。Blender 选中网格 → PE Bridge →「导出选中到 PE」，在 PE 点「是」才导入。支持基础色、材质槽分件、第一套 UV 的常用贴图；反向暂只回读基础色。手动 PENB 和旧 DH 回退均保留。下文 1.3.8 说明用于 PEVC 和旧 DH 通道。
+> **1.3.11 原生测试版：** 两端都更新。PE 菜单「PE原生互导 → 发送选中到 Blender」，再在 Blender 点「接收 PE 模型」。Blender → PE 原生直发与 PE 确认保留；补上无材质中性灰、基础色纹理调制和第三张 ORM 的 AO 槽。PE → Blender 仅随包引用本机可读的贴图路径，不提取内嵌贴图。下面的 1.3.8 说明用于 PEVC 和旧 DH 通道。
 
 # PostEngineer Blender 互导插件 1.3.8
 

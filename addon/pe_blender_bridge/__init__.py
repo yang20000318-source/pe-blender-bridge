@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 10),
+    "version": (1, 3, 11),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1707,6 +1707,9 @@ def native_nodes(context):
     return nodes
 
 
+NATIVE_RECEIVER_CLASS = "PENativeBridgeConfirmReceiver_2"
+
+
 class PE_OT_send_native(bpy.types.Operator):
     bl_idname = 'pe_bridge.send_native'
     bl_label = '导出选中到 PE'
@@ -1720,7 +1723,7 @@ class PE_OT_send_native(bpy.types.Operator):
             from ctypes import wintypes as W
             import uuid
             ui = ctypes.WinDLL('user32', use_last_error=True)
-            receiver = 'PENativeBridgeConfirmReceiver_2'
+            receiver = NATIVE_RECEIVER_CLASS
             title = 'PE Native Bridge Confirm'
             ui.FindWindowExW.argtypes = (W.HWND, W.HWND, W.LPCWSTR, W.LPCWSTR)
             ui.FindWindowExW.restype = W.HWND
@@ -1784,6 +1787,60 @@ class PE_OT_export_penb(bpy.types.Operator, ExportHelper):
                 staged.unlink(missing_ok=True)
 
 
+def import_native_package(path):
+    nodes = list(penb.iter_nodes(path))
+    for node in nodes:
+        if node.get('material'):
+            raw = node['material']
+            node['material'] = dict(name=raw['name'], diffuse=argb_from_rgba(raw['rgba']),
+                                    opacity=raw['rgba'][3],
+                                    **{key: {'filename': raw[key]} for key in penb.TEXTURE_KEYS if raw.get(key)})
+    return import_scene_dict({"nodes": nodes})
+
+
+def native_inbox_files():
+    import re
+    local = os.environ.get('LOCALAPPDATA')
+    if not local:
+        return []
+    inbox = Path(local) / 'PEBlenderNativeInbox'
+    pattern = re.compile(r'PEToBlender_\{[0-9a-fA-F-]{36}\}\.penb')
+    files = []
+    for path in inbox.glob('PEToBlender_*.penb'):
+        try:
+            if pattern.fullmatch(path.name) and not path.is_symlink() and path.is_file():
+                files.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    return [path for _, path in sorted(files)]
+
+
+class PE_OT_receive_native(bpy.types.Operator):
+    bl_idname = 'pe_bridge.receive_native'
+    bl_label = '接收 PE 模型'
+    bl_description = '导入 PE 端发送的下一份网格包，不会启动旧 DH 监听'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        files = native_inbox_files()
+        if not files:
+            self.report({'WARNING'}, '没有待接收的模型。请在 PE 选中节点，再点「发送选中到 Blender」。')
+            return {'CANCELLED'}
+        path = files[0]
+        try:
+            created = import_native_package(path)
+        except (OSError, ValueError, RuntimeError, EOFError) as exc:
+            self.report({'ERROR'}, f'{path.name} 导入失败：{exc}；原包保留')
+            return {'CANCELLED'}
+        try:
+            path.unlink()
+        except OSError as exc:
+            self.report({'WARNING'}, f'模型已导入，但未能删除接收队列文件：{exc}')
+            return {'FINISHED'}
+        self.report({'INFO'}, '已从 PE 接收 %d 个网格' % len(created))
+        return {'FINISHED'}
+
+
 class PE_OT_import_penb(bpy.types.Operator, ImportHelper):
     bl_idname = "pe_bridge.import_penb"
     bl_label = "导入 PE 网格包"
@@ -1792,14 +1849,7 @@ class PE_OT_import_penb(bpy.types.Operator, ImportHelper):
 
     def execute(self, context):
         try:
-            nodes = list(penb.iter_nodes(self.filepath))
-            for node in nodes:
-                if node.get('material'):
-                    raw = node['material']
-                    node['material'] = dict(name=raw['name'], diffuse=argb_from_rgba(raw['rgba']),
-                                            opacity=raw['rgba'][3],
-                                            **{key: {'filename': raw[key]} for key in penb.TEXTURE_KEYS if raw.get(key)})
-            created = import_scene_dict({"nodes": nodes})
+            created = import_native_package(self.filepath)
             self.report({"INFO"}, "已导入 %d 个静态网格" % len(created))
             return {"FINISHED"}
         except (OSError, ValueError, RuntimeError, EOFError) as exc:
@@ -1950,6 +2000,7 @@ class PE_PT_bridge_panel(bpy.types.Panel):
         native.enabled = EXPORT_JOB is None
         native.label(text="原生静态网格测试（无 DH）")
         native.operator("pe_bridge.send_native", icon="EXPORT")
+        native.operator("pe_bridge.receive_native", icon="IMPORT")
         native.operator("pe_bridge.export_penb", icon="EXPORT")
         native.operator("pe_bridge.import_penb", icon="IMPORT")
         prefs = addon_prefs()
@@ -2000,6 +2051,7 @@ classes = (
     PE_OT_export_json,
     PE_OT_import_json,
     PE_OT_send_native,
+    PE_OT_receive_native,
     PE_OT_export_penb,
     PE_OT_import_penb,
     PE_OT_export_to_pe,
