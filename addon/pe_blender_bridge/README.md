@@ -1,4 +1,4 @@
-> **1.3.13 原生材质对照测试版：** 普通互导保持原层级和同路径原位更新；另提供「发送材质 A/B 对照（仅测试场景）」和 PE 的「PE Native Bridge → Log selected material」。未确认修复 PE 视口变黑。下文为旧 DH 和 PEVC 的说明。
+> **1.3.19 原生纯色材质测试版：** Blender → PE 发送未连线的 Principled Base Color；贴图接线、透明度、PE 层级和同路径原位更新保持不变。PE 端沿用 1.3.18，无需替换 PLU。下面保留旧 DH 和 PEVC 说明。
 
 # PostEngineer Blender 互导插件 1.3.8
 

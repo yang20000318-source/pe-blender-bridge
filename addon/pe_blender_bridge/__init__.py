@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (1, 3, 13),
+    "version": (1, 3, 19),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1660,8 +1660,13 @@ def native_nodes(context, comparison=False):
             return None
         key = mat.as_pointer()
         if key not in materials:
-            # Same color source as the DH standard-material exporter.
+            # Viewport display and shader Base Color are independent in Blender.
+            # Export the actual constant shader color; keep the existing
+            # fallback for linked texture graphs and preserve opacity.
             rgba = list(mat.diffuse_color)
+            base_color = linked_input(find_principled_bsdf(mat), ("Base Color", "BaseColor"))
+            if base_color is not None and not base_color.is_linked:
+                rgba[:3] = base_color.default_value[:3]
             if not all(math.isfinite(c) for c in rgba):
                 raise ValueError(mat.name + '：材质颜色异常')
             data = {'name': mat.name, 'rgba': [max(0, min(1, c)) for c in rgba]}
