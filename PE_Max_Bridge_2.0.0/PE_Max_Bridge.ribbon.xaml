@@ -1,0 +1,17 @@
+<wpfcust:MaxRibbonTab
+  xmlns:wpfcust="clr-namespace:WPFCustomControls;assembly=WPFCustomControls"
+  xmlns:ads="clr-namespace:Autodesk.Windows;assembly=AdWindows"
+  Name="PEMaxBridgeTab" Title="PE 互导" UID="29653cb1-1706-4e86-a661-2c52ec29d331">
+  <wpfcust:MaxModelingRibbonPanel ResizeStyle="NeverHideText, NeverCollapsePanel"
+    UID="790dc953-c614-4b0e-9442-e8762a3cc193">
+    <wpfcust:MaxRibbonPanelSource Name="PEMaxBridgePanel" Title="静态模型"
+      UID="cca7feda-0fbc-43cc-94d0-16a3c8e859e0">
+      <ads:RibbonButton Text="互导面板" ShowText="True" Id="PEBridgePanel"
+        CommandHandler="{wpfcust:ActionItem MacroName=PEBridgePanel, MacroCategory=PE Bridge}" />
+      <ads:RibbonButton Text="发送到 PE" ShowText="True" Id="PEBridgeSend"
+        CommandHandler="{wpfcust:ActionItem MacroName=PEBridgeSend, MacroCategory=PE Bridge}" />
+      <ads:RibbonButton Text="接收 PE 模型" ShowText="True" Id="PEBridgeReceive"
+        CommandHandler="{wpfcust:ActionItem MacroName=PEBridgeReceive, MacroCategory=PE Bridge}" />
+    </wpfcust:MaxRibbonPanelSource>
+  </wpfcust:MaxModelingRibbonPanel>
+</wpfcust:MaxRibbonTab>

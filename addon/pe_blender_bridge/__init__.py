@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PostEngineer Bridge",
     "author": "YY",
-    "version": (2, 0, 10),
+    "version": (2, 0, 12),
     "blender": (3, 3, 0),
     "location": "View3D > Sidebar > PE Bridge",
     "description": "Exchange mesh scene data between Blender and PostEngineer through PENB or legacy DH.dll",
@@ -1316,9 +1316,15 @@ def import_scene_steps(scene_data):
         mesh.from_pydata(mesh_data.get("vertices", []), [], mesh_data.get("faces", []))
         mesh.update()
 
-        material = create_material(node.get("material"))
-        if material:
-            mesh.materials.append(material)
+        material_slots = node.get("submaterials")
+        if material_slots:
+            for data in material_slots:
+                mesh.materials.append(create_material(data or {"name": "PE_Default", "native_pack": True}))
+        else:
+            material = create_material(node.get("material"))
+            if material:
+                mesh.materials.append(material)
+        if mesh.materials:
             for index, material_id in enumerate(mesh_data.get("material_ids", [])):
                 if index < len(mesh.polygons):
                     mesh.polygons[index].material_index = max(0, int(material_id) - 1)
@@ -1744,7 +1750,7 @@ class PE_OT_import_json(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
-def native_node_steps(context, comparison=False):
+def native_node_steps(context, comparison=False, submaterials=False):
     depsgraph = context.evaluated_depsgraph_get()
     nodes, materials = [], {}
     session = ModelTextureSession()
@@ -1786,6 +1792,16 @@ def native_node_steps(context, comparison=False):
                 if len(groups) <= 1:
                     slot_id = next(iter(groups), 0)
                     node['material'] = material_data(slots[slot_id - 1]) if slot_id else None
+                    nodes.append(node)
+                    continue
+                if submaterials and not comparison:
+                    if len(groups) > 255:
+                        raise ValueError(obj.name + '：PE 单网格最多支持 255 个已使用的子材质')
+                    remap = {slot: i for i, slot in enumerate(groups, 1)}
+                    node['submaterials'] = [
+                        material_data(slots[slot - 1]) if slot else None for slot in groups
+                    ]
+                    node['face_slots'] = [remap.get(slot, remap.get(0)) for slot in mesh['material_ids']]
                     nodes.append(node)
                     continue
                 for slot_id, indices in groups.items():
@@ -1830,7 +1846,7 @@ def native_nodes(context, comparison=False):
 NATIVE_PROGRESS = None
 NATIVE_DIALOG_ACTIVE = False
 NATIVE_PROMPTED = set()
-NATIVE_PLUGIN_SHA256 = '5ed52962998a05ba94787b335debf2dcfca3f02ab67cccd9c55e934c0e736a8c'
+NATIVE_PLUGIN_SHA256 = 'e06d706e58d01a80f5fc5e94689ae5c775f4456249a1b21ba7a4f42098ec2b46'
 
 
 class NativeProgressMixin:
@@ -1928,7 +1944,15 @@ class PE_OT_send_native(NativeProgressMixin, bpy.types.Operator):
                 raise RuntimeError('检测到多个 PE 原生桥接窗口，请只保留一个目标 PE。')
             class CopyData(ctypes.Structure):
                 _fields_ = [('id', ctypes.c_size_t), ('size', W.DWORD), ('data', ctypes.c_void_p)]
-            node_data = yield from native_node_steps(context, comparison=self.comparison)
+            capability = ctypes.c_size_t()
+            query = ui.SendMessageTimeoutW
+            query.argtypes = (W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT,
+                              ctypes.POINTER(ctypes.c_size_t))
+            query.restype = ctypes.c_ssize_t
+            supports_slots = bool(query(hwnd, 0x8000 + 82, 0, 0, 0x22, 1000, ctypes.byref(capability))
+                                  and capability.value == 5)
+            node_data = yield from native_node_steps(context, comparison=self.comparison,
+                                                     submaterials=supports_slots)
             path = Path(tempfile.gettempdir()) / ('PENativeOffer_' + uuid.uuid4().hex + '.penb')
             with path.open('xb') as handle:
                 yield from penb.write_package_steps(handle, node_data)
@@ -1936,10 +1960,7 @@ class PE_OT_send_native(NativeProgressMixin, bpy.types.Operator):
             text = ctypes.create_unicode_buffer(str(path))
             message = CopyData(0x50454E32, ctypes.sizeof(text), ctypes.addressof(text))
             result = ctypes.c_size_t()
-            send = ui.SendMessageTimeoutW
-            send.argtypes = (W.HWND, W.UINT, W.WPARAM, ctypes.POINTER(CopyData), W.UINT, W.UINT, ctypes.POINTER(ctypes.c_size_t))
-            send.restype = ctypes.c_ssize_t
-            if not send(hwnd, 0x004A, 0, ctypes.byref(message), 0x22, 2000, ctypes.byref(result)):
+            if not query(hwnd, 0x004A, 0, ctypes.addressof(message), 0x22, 2000, ctypes.byref(result)):
                 keep = True  # delivery may race the timeout; PE owns cleanup if it received the file
                 raise RuntimeError('PE 未确认收到请求，请切换到 PE 检查是否弹窗，或确认两边权限级别相同。')
             if result.value == 2:
@@ -1959,6 +1980,14 @@ class PE_OT_send_native(NativeProgressMixin, bpy.types.Operator):
 
 
 def import_native_steps(path):
+    def material_from_package(raw):
+        if not raw:
+            return None
+        return dict(name=raw['name'], diffuse=argb_from_rgba(raw['rgba']), native_pack=True,
+                    opacity=raw['rgba'][3],
+                    **{key: {'filename': raw[key], 'name': raw.get(key + '_name') or Path(raw[key]).stem}
+                       for key in penb.TEXTURE_KEYS if raw.get(key)})
+
     nodes = []
     with penb.open_nodes(path) as (handle, iterator):
         size = os.fstat(handle.fileno()).st_size
@@ -1968,12 +1997,9 @@ def import_native_steps(path):
             yield 0.02 + 0.46 * handle.tell() / size, '读取并校验接收队列' 
     for node in nodes:
         if node.get('material'):
-            raw = node['material']
-            node['material'] = dict(name=raw['name'], diffuse=argb_from_rgba(raw['rgba']), native_pack=True,
-                                    opacity=raw['rgba'][3],
-                                    **{key: {'filename': raw[key],
-                                             'name': raw.get(key + '_name') or Path(raw[key]).stem}
-                                       for key in penb.TEXTURE_KEYS if raw.get(key)})
+            node['material'] = material_from_package(node['material'])
+        if node.get('submaterials'):
+            node['submaterials'] = [material_from_package(raw) for raw in node['submaterials']]
     return (yield from import_scene_steps({"nodes": nodes}))
 
 

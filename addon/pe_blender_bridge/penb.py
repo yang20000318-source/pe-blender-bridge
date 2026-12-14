@@ -19,10 +19,29 @@ def _vector(handle, kind, values):
     values.tofile(handle)
 
 
+def _write_material(handle, material):
+    handle.write(struct.pack('<I', int(bool(material))))
+    if not material:
+        return
+    rgba = material['rgba']
+    if len(rgba) != 4 or not all(0 <= c <= 1 for c in rgba):
+        raise ValueError('材质颜色无效')
+    handle.write(struct.pack('<4f', *rgba))
+    texts = [material.get('name') or '']
+    for key in TEXTURE_KEYS:
+        texts.extend((material.get(key) or '', material.get(key + '_name') or ''))
+    for text in texts:
+        encoded = text.encode('utf-8')
+        if '\0' in text or len(encoded) > 32768:
+            raise ValueError('材质名称或贴图路径无效')
+        handle.write(struct.pack('<I', len(encoded)) + encoded)
+
+
 def write_package_steps(handle, nodes):
     if not 0 < len(nodes) <= 100000:
         raise ValueError('没有可导出的网格，或网格对象数量超限')
-    version = 3 if any(n.get('material') for n in nodes) else 1
+    version = (5 if any(n.get('submaterials') for n in nodes)
+               else 3 if any(n.get('material') for n in nodes) else 1)
     handle.write(MAGIC + struct.pack('<II', version, len(nodes)))
     for index, node in enumerate(nodes):
         yield 0.55 + 0.4 * index / len(nodes), "打包模型与材质"
@@ -84,24 +103,18 @@ def write_package_steps(handle, nodes):
             _vector(handle, kind, values)
 
         if version >= 2:
-            material = node.get('material')
-            handle.write(struct.pack('<I', int(bool(material))))
-            if material:
-                rgba = material['rgba']
-                if len(rgba) != 4 or not all(0 <= c <= 1 for c in rgba):
-                    raise ValueError('材质颜色无效')
-                handle.write(struct.pack('<4f', *rgba))
-                keys = ('name', *TEXTURE_KEYS) if version == 2 else None
-                texts = ([material.get(key) or '' for key in keys] if keys else
-                         [material.get('name') or ''] + [text for key in TEXTURE_KEYS
-                          for text in (material.get(key) or '', material.get(key + '_name') or '')])
-                for text in texts:
-                    if '\0' in text:
-                        raise ValueError('材质文本无效')
-                    encoded = text.encode('utf-8')
-                    if len(encoded) > 32768:
-                        raise ValueError('材质名称或贴图路径太长')
-                    handle.write(struct.pack('<I', len(encoded)) + encoded)
+            _write_material(handle, node.get('material'))
+        if version == 5:
+            materials = node.get('submaterials', ())
+            handle.write(struct.pack('<I', len(materials)))
+            if materials:
+                slots = node['face_slots']
+                if len(materials) > 255 or len(slots) != len(faces) or any(
+                        not 1 <= slot <= len(materials) for slot in slots):
+                    raise ValueError('逐面子材质索引无效')
+                for material in materials:
+                    _write_material(handle, material)
+                handle.write(bytes(slots))
 
 
 def write_package(handle, nodes):
@@ -156,11 +169,41 @@ def read_nodes(handle):
     def rows(values, width):
         return [tuple(values[i:i+width]) for i in range(0, len(values), width)]
 
+    def read_material(version):
+        present, = unpack('<I')
+        if present not in (0, 1):
+            raise ValueError('无效的材质标记')
+        if not present:
+            return None
+        rgba = unpack('<4f')
+        if not all(0 <= c <= 1 for c in rgba):
+            raise ValueError('无效的材质颜色')
+        mat_data = {'rgba': rgba}
+        keys = ('name', *TEXTURE_KEYS)
+        for key in keys:
+            length, = unpack('<I')
+            if length > 32768:
+                raise ValueError('材质文本过长')
+            text = read(length).decode('utf-8')
+            if '\0' in text:
+                raise ValueError('材质文本无效')
+            mat_data[key] = text
+            if version >= 3 and key != 'name':
+                length, = unpack('<I')
+                if length > 32768:
+                    raise ValueError('贴图名称过长')
+                texture_name = read(length).decode('utf-8')
+                if '\0' in texture_name:
+                    raise ValueError('贴图名称无效')
+                mat_data[key + '_name'] = texture_name
+        return mat_data
+
     if read(8) != MAGIC:
         raise ValueError('不是 PE Native Bridge 网格包')
     version, count = unpack('<II')
-    if version not in (1, 2, 3, 4) or not 0 < count <= 100000:
+    if version not in (1, 2, 3, 4, 6) or not 0 < count <= 100000:
         raise ValueError('网格包版本或对象数无效')
+    have_meshes = False
     for _ in range(count):
         length, = unpack('<I')
         if length > 1024 * 1024:
@@ -182,46 +225,43 @@ def read_nodes(handle):
         ids = vector('I', f * 3)
         if max(ids) >= v:
             raise ValueError('顶点索引超出范围')
-        faces = rows(ids, 3)
-        if any(len(set(face)) != 3 for face in faces):
-            raise ValueError('三角面的索引重复')
+        # Some PE importers leave zero-area faces with repeated vertex indices.
+        triangles = rows(ids, 3)
+        kept = [i for i, (a, b, c) in enumerate(triangles) if a != b and b != c and c != a]
+        faces = [triangles[i] for i in kept]
         # v1 test transport supports one UV set on the Blender side.
         uv0 = [tuple(uv[i * paths * 2:i * paths * 2 + 2]) for i in range(v)] if paths else []
         mesh = {'vertices': verts, 'faces': faces,
-                'normals': [normals[i] for i in ids] if normals else [],
+                'normals': [normals[i] for face in faces for i in face] if normals else [],
                 'uv_layers': [{'name': 'UVMap', 'coords': uv0, 'faces': faces}] if paths else []}
         node = {'name': name, 'world_matrix': [mat[i] for i in (0,1,2,4,5,6,8,9,10,12,13,14)], 'mesh': mesh}
         if source_path is not None:
             node['pe_path'] = source_path
         if version >= 2:
-            present, = unpack('<I')
-            if present not in (0, 1):
-                raise ValueError('无效的材质标记')
-            if present:
-                rgba = unpack('<4f')
-                if not all(0 <= c <= 1 for c in rgba):
-                    raise ValueError('无效的材质颜色')
-                mat_data = {'rgba': rgba}
-                keys = ('name', *TEXTURE_KEYS)
-                for key in keys:
-                    length, = unpack('<I')
-                    if length > 32768:
-                        raise ValueError('材质文本过长')
-                    text = read(length).decode('utf-8')
-                    if '\0' in text:
-                        raise ValueError('材质文本无效')
-                    mat_data[key] = text
-                    if version >= 3 and key != 'name':
-                        length, = unpack('<I')
-                        if length > 32768:
-                            raise ValueError('贴图名称过长')
-                        texture_name = read(length).decode('utf-8')
-                        if '\0' in texture_name:
-                            raise ValueError('贴图名称无效')
-                        mat_data[key + '_name'] = texture_name
-                node['material'] = mat_data
-        yield node
-    if version == 4:
+            material = read_material(version)
+            if material is not None:
+                node['material'] = material
+        if version == 6:
+            slots, = unpack('<I')
+            if slots > 255:
+                raise ValueError('子材质数量超限')
+            if slots:
+                materials = [read_material(version) for _ in range(slots)]
+                assignments = read(f)
+                if max(assignments) > slots:
+                    raise ValueError('逐面子材质索引无效')
+                selected = [assignments[i] for i in kept]
+                if 0 in selected:
+                    materials.append(node.get('material'))
+                    selected = [slot or len(materials) for slot in selected]
+                node['submaterials'] = materials
+                mesh['material_ids'] = selected
+        if faces:
+            have_meshes = True
+            yield node
+    if not have_meshes:
+        raise ValueError('模型包没有可导入的三角面')
+    if version in (4, 6):
         ancestors, = unpack('<I')
         if ancestors > 100000:
             raise ValueError('父节点数量超限')
