@@ -2,8 +2,8 @@
     [string]$Compiler = (Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
     [string]$ReferenceAssemblies = (Join-Path ${env:ProgramFiles(x86)} 'Reference Assemblies/Microsoft/Framework/.NETFramework/v4.8'),
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
-    [string]$BlenderZip = 'releases/PE_Blender_Bridge_2.0.12.zip',
-    [string]$Output = 'PE_三端互导安装器_原生版_2.0.13.exe'
+    [string]$BlenderZip = 'releases/PE_Blender_Bridge_2.0.15.zip',
+    [string]$Output = 'PE_三端互导安装器_原生版_2.0.16.exe'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,3 +60,4 @@ try {
     $zip.Dispose()
     if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
 }
+

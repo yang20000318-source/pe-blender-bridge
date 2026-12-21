@@ -10,6 +10,7 @@ using System.Text.RegularExpressions;
 using System.Xml;
 using Microsoft.Win32;
 
+[assembly: AssemblyFileVersion("2.0.16.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 internal static partial class Program
@@ -28,7 +29,9 @@ internal static partial class Program
     private sealed class Target
     {
         public string App, Exe, Destination, Version, LanguageRoot;
-        public bool Recommended;
+        public bool Recommended, Busy, Manual, Present, Current, NeedsEnable;
+        public string Error;
+        public string Key {get{return App+"|"+Destination;}}
         public override string ToString()
         {
             return App + " " + Version + (Recommended ? " · 推荐" : "") + "    " + Destination;
@@ -73,7 +76,7 @@ internal static partial class Program
                 {
                     var value = key == null ? null : key.GetValue(null) as string;
                     if (!String.IsNullOrWhiteSpace(value))
-                        yield return Path.GetDirectoryName(value.Trim('"'));
+                        yield return RegisteredExecutableDirectory(value);
                 }
                 foreach (string exe in Running(name))
                     if (File.Exists(exe)) yield return Path.GetDirectoryName(exe);
@@ -90,10 +93,25 @@ internal static partial class Program
                     if (product == null) continue;
                     string title = product.GetValue("DisplayName", "") as string ?? "";
                     if (Regex.IsMatch(title, "PostEngineer|3ds Max|Blender", RegexOptions.IgnoreCase))
-                        yield return product.GetValue("InstallLocation", "") as string;
+                    {
+                        var location = product.GetValue("InstallLocation", "") as string;
+                        if (!String.IsNullOrWhiteSpace(location))
+                            yield return Environment.ExpandEnvironmentVariables(location.Trim().Trim('"'));
+                        yield return RegisteredExecutableDirectory(product.GetValue("DisplayIcon") as string);
+                    }
                 }
             }
         }
+    }
+
+    private static string RegisteredExecutableDirectory(string value)
+    {
+        if (String.IsNullOrWhiteSpace(value)) return null;
+        var match = Regex.Match(value.Trim(), "^\x22?(.+?\\.exe)(?:\x22)?(?:,\\s*-?\\d+)?$", RegexOptions.IgnoreCase);
+        if (!match.Success) return null;
+        var exe = Environment.ExpandEnvironmentVariables(match.Groups[1].Value);
+        return File.Exists(exe) && ExeNames.Contains(Path.GetFileName(exe), StringComparer.OrdinalIgnoreCase)
+            ? Path.GetDirectoryName(exe) : null;
     }
 
     private static List<Target> FindTargets()
@@ -109,21 +127,37 @@ internal static partial class Program
         {
             if (drive.DriveType != DriveType.Fixed) continue;
             scanRoots.AddRange(Directories(drive.RootDirectory.FullName).Where(IsSearchFolder));
-            roots.Add(drive.RootDirectory.FullName);
+            Scan(drive.RootDirectory.FullName, 2, roots);
         }
         foreach (string root in scanRoots.Distinct(StringComparer.OrdinalIgnoreCase))
             Scan(root, 3, roots);
-        var targets = roots.SelectMany(GetTargets).GroupBy(t => t.App + "|" + t.Destination, StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.OrderByDescending(t => t.Recommended).First()).ToList();
+        var saved=Saved();
+        roots.UnionWith(saved);
+        var targets = roots.SelectMany(Probe).GroupBy(t => t.App + "|" + t.Destination, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderByDescending(t=>saved.Contains(Path.GetDirectoryName(t.Exe))).ThenByDescending(t => t.Recommended).First()).ToList();
         foreach (var group in targets.GroupBy(t => t.App))
         {
-            var best = group.OrderByDescending(t => Running(Path.GetFileName(t.Exe)).Contains(t.Exe, StringComparer.OrdinalIgnoreCase))
-                .ThenByDescending(t => t.Recommended).ThenByDescending(t => t.Version, StringComparer.OrdinalIgnoreCase).First();
+            var running = Running(Path.GetFileName(group.First().Exe));
+            foreach(var t in group) t.Manual=saved.Contains(Path.GetDirectoryName(t.Exe));
+            var best = group.OrderByDescending(t => running.Contains(t.Exe, StringComparer.OrdinalIgnoreCase))
+                .ThenByDescending(t=>t.Manual).ThenByDescending(t => t.Recommended).ThenByDescending(t => Regex.Replace(t.Version,@"\d+",m=>m.Value.PadLeft(16,'0')), StringComparer.OrdinalIgnoreCase).First();
             foreach (Target target in group) target.Recommended = target == best;
         }
+        Inspect(targets);
         return targets.OrderByDescending(t => t.Recommended)
             .ThenBy(t => Array.IndexOf(new[] { "PE", "3ds Max", "Blender" }, t.App))
             .ThenByDescending(t => t.Version).ToList();
+    }
+
+    private static string SoftwareDirectory(string input)
+    {
+        var path = Environment.ExpandEnvironmentVariables(input.Trim().Trim('"'));
+        if (!Path.IsPathRooted(path)) throw new ArgumentException("请输入完整的软件路径。");
+        path = Path.GetFullPath(path);
+        if (Directory.Exists(path)) return path.Length>3 ? path.TrimEnd(Path.DirectorySeparatorChar) : path;
+        if (ExeNames.Contains(Path.GetFileName(path), StringComparer.OrdinalIgnoreCase) && File.Exists(path))
+            return Path.GetDirectoryName(path);
+        throw new DirectoryNotFoundException("找不到指定的目录或软件主程序。");
     }
 
     private static bool IsSearchFolder(string path)
@@ -212,16 +246,62 @@ internal static partial class Program
         using(var source=entry.Open()){ source.CopyTo(buffer); return buffer.ToArray(); }
     }
 
-    private static string Install(Target target)
+    private static readonly string History=Path.Combine(Local,"PEInterop","installer-paths.txt");
+    private static HashSet<string> Saved()
     {
-        if (Running(Path.GetFileName(target.Exe)).Any(path => target.App=="Blender" ||
-                path.Length==0 || path.Equals(target.Exe,StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException("软件正在运行，请退出后重试。");
-        var files=new Dictionary<string,byte[]>(StringComparer.OrdinalIgnoreCase);
+        var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try {
+            if(File.Exists(History)) foreach(string p in File.ReadAllLines(History))
+                if(Regex.IsMatch(p,@"^[a-zA-Z]:\\") && Directory.Exists(p)) paths.Add(p);
+        } catch(IOException) {} catch(UnauthorizedAccessException) {}
+        return paths;
+    }
+    private static Target[] Probe(string path)
+    {
+        try {return GetTargets(path).ToArray();}
+        catch(IOException) {} catch(UnauthorizedAccessException) {} catch(ArgumentException) {}
+        catch(System.ComponentModel.Win32Exception) {}
+        return new Target[0];
+    }
+    private static bool Active(Target t)
+    {
+        return Running(Path.GetFileName(t.Exe)).Any(p=>t.App=="Blender" || p.Length==0 || p.Equals(t.Exe,StringComparison.OrdinalIgnoreCase));
+    }
+    private static bool Matches(string path,byte[] data)
+    {
+        if(!File.Exists(path) || new FileInfo(path).Length!=data.Length) return false;
+        using(var stream=File.OpenRead(path)) {
+            var buf=new byte[65536];
+            int n,offset=0;
+            while((n=stream.Read(buf,0,buf.Length))>0) {
+                if(offset+n>data.Length) return false;
+                for(int i=0;i<n;i++) if(buf[i]!=data[offset+i]) return false;
+                offset+=n;
+            }
+            return offset==data.Length;
+        }
+    }
+    private static void Inspect(IEnumerable<Target> targets)
+    {
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("PEInterop.payload.zip"))
-        using(var archive=new ZipArchive(stream,ZipArchiveMode.Read))
+        using(var archive=new ZipArchive(stream,ZipArchiveMode.Read)) {
+            var cache=new Dictionary<string,byte[]>();
+            foreach(var t in targets) try {
+                t.Busy=Active(t);
+                var files=Plan(t,archive,cache);
+                t.Present=files.Keys.Any(k=>!k.EndsWith(".xaml",StringComparison.OrdinalIgnoreCase) && File.Exists(k));
+                t.Current=files.All(f=>Matches(f.Key,f.Value));
+            } catch(Exception e) { t.Error=e.Message; }
+        }
+    }
+    private static Dictionary<string,byte[]> Plan(Target target,ZipArchive archive,Dictionary<string,byte[]> cache)
+    {
+        var files=new Dictionary<string,byte[]>(StringComparer.OrdinalIgnoreCase);
         {
-            Action<string,string> add=(entry,path)=>files.Add(SafePath(target.Destination,path),Read(archive,entry));
+            Action<string,string> add=(entry,path)=>{
+                if(!cache.ContainsKey(entry)) cache[entry]=Read(archive,entry);
+                files.Add(SafePath(target.Destination,path),cache[entry]);
+            };
             if(target.App=="PE") add("PE/PENativeBridge.plu","PENativeBridge.plu");
             else if(target.App=="Blender")
             {
@@ -242,6 +322,17 @@ internal static partial class Program
                 foreach(string config in configs) files.Add(config,Encoding.UTF8.GetBytes(UpdateRibbon(File.ReadAllText(config),tab)));
             }
         }
+        return files;
+    }
+    private static string Install(Target target)
+    {
+        if (Running(Path.GetFileName(target.Exe)).Any(path => target.App=="Blender" ||
+                path.Length==0 || path.Equals(target.Exe,StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("软件正在运行，请退出后重试。");
+        Dictionary<string,byte[]> files;
+        using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("PEInterop.payload.zip"))
+        using(var archive=new ZipArchive(stream,ZipArchiveMode.Read))
+            files=Plan(target,archive,new Dictionary<string,byte[]>());
         string backup=Path.Combine(Local,"PEInteropBackups",DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,6));
         var changed=new List<KeyValuePair<string,string>>();
         try
@@ -251,7 +342,7 @@ internal static partial class Program
                 string previous=null;
                 if(File.Exists(file.Key))
                 {
-                    if(File.ReadAllBytes(file.Key).SequenceEqual(file.Value)) continue;
+                    if(Matches(file.Key,file.Value)) continue;
                     previous=SafePath(backup,file.Key.Substring(target.Destination.TrimEnd('\\').Length).TrimStart('\\'));
                     Directory.CreateDirectory(Path.GetDirectoryName(previous));
                     File.Copy(file.Key,previous);
@@ -259,6 +350,7 @@ internal static partial class Program
                 WriteAtomically(file.Key,file.Value);
                 changed.Add(new KeyValuePair<string,string>(file.Key,previous));
             }
+            foreach(var f in files) if(!Matches(f.Key,f.Value)) throw new IOException("文件校验失败 "+f.Key);
         }
         catch(Exception error)
         {
@@ -277,7 +369,11 @@ internal static partial class Program
             throw;
         }
         string result=target.App+" "+target.Version+(changed.Count==0 ? " · 已是当前版本" : " · 已安装 "+changed.Count+" 个文件");
-        if(target.App=="Blender") result+=EnableBlender(target,backup);
+        if(target.App=="Blender") {
+            target.NeedsEnable=true;
+            try {result+=EnableBlender(target,backup);}
+            catch(Exception e) {result+="。请手动启用 PostEngineer Bridge。"+e.Message;}
+        }
         if(Directory.Exists(backup)) result=result.TrimEnd('。')+"。备份 "+backup;
         return result;
     }
@@ -312,7 +408,7 @@ internal static partial class Program
                 }
                 if(process.ExitCode!=0) return "。自动启用失败，可在 Blender 插件偏好设置里启用 PostEngineer Bridge。";
             }
-            return "。插件已启用。";
+            target.NeedsEnable=false; return "。插件已启用。";
         }
         catch(IOException) { return "。请在 Blender 插件偏好设置里启用 PostEngineer Bridge。"; }
         catch(System.ComponentModel.Win32Exception) { return "。请在 Blender 插件偏好设置里启用 PostEngineer Bridge。"; }
@@ -362,3 +458,4 @@ internal static partial class Program
         return result;
     }
 }
+

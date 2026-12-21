@@ -11,6 +11,7 @@
 #include "VsUtility.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -275,6 +276,13 @@ public:
         // Paint only; do not dispatch arbitrary PE commands during scene updates.
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
+    void marquee(const wchar_t* stage) {
+        if (label) SetWindowTextW(label, stage);
+        if (bar) {
+            SetWindowLongPtrW(bar, GWL_STYLE, GetWindowLongPtrW(bar, GWL_STYLE) | PBS_MARQUEE);
+            SendMessageW(bar, PBM_SETMARQUEE, TRUE, 35);
+        }
+    }
 };
 
 static bool ensurePbr(VS_KEY field) {
@@ -320,9 +328,11 @@ static bool ownedBridgeField(VS_KEY field) {
     return !memcmp(tag, data, sizeof(tag));
 }
 
-static void walkMeshes(VS_KEY root, std::vector<VS_KEY>& out, std::set<VS_KEY>& visited) {
+static void walkMeshes(VS_KEY root, std::vector<VS_KEY>& out, std::set<VS_KEY>& visited,
+                       std::vector<VS_KEY>* fields = nullptr) {
     if (!root || root == INVALID_KEY || !visited.insert(root).second || visited.size() > 100000) return;
     if (isTriMesh(root)) out.push_back(root);
+    else if (fields && validModelTreeKey(root)) fields->push_back(root);
     const char* types[] = {"fields", "geometries", "trimeshes", "trimesh", "meshes"};
     for (const char* type : types) {
         VS_KEY* children = NULL;
@@ -330,7 +340,7 @@ static void walkMeshes(VS_KEY root, std::vector<VS_KEY>& out, std::set<VS_KEY>& 
         VsShowFieldContentsByKey(root, type, count, children);
         if (!children || count <= 0 || count > 100000) continue;
         const std::vector<VS_KEY> snapshot(children, children + count);
-        for (VS_KEY child : snapshot) walkMeshes(child, out, visited);
+        for (VS_KEY child : snapshot) walkMeshes(child, out, visited, fields);
     }
 }
 
@@ -737,7 +747,8 @@ static MaterialRecord captureSubmaterial(VS_KEY field, int slot, const MaterialR
 }
 
 static bool captureMesh(VS_KEY meshKey, MeshRecord& record, int& lost, VS_KEY& ownerKey,
-                        std::map<VS_KEY, std::string>& textureCache, bool withTextures = true) {
+                        std::map<VS_KEY, std::string>& textureCache, bool withTextures = true,
+                        bool geometryOnly = false, bool firstUvOnly = false) {
     VS_KEY owner = INVALID_KEY;
     VsShowOwner(meshKey, owner);
     VS_KEY nameKey = owner && owner != INVALID_KEY ? owner : meshKey;
@@ -751,7 +762,7 @@ static bool captureMesh(VS_KEY meshKey, MeshRecord& record, int& lost, VS_KEY& o
     const auto& api = submaterialApi();
     int slotCount = 0;
     const unsigned char* faceSlots = nullptr;
-    const bool hasSlots = api.readFaces && api.read &&
+    const bool hasSlots = !geometryOnly && api.readFaces && api.read &&
         api.readFaces(meshKey, slotCount, faceSlots) && slotCount > 0 && slotCount <= 100000000 && faceSlots;
     const auto originalSlots = hasSlots ? std::vector<unsigned char>(faceSlots, faceSlots + slotCount)
                                        : std::vector<unsigned char>();
@@ -779,15 +790,16 @@ static bool captureMesh(VS_KEY meshKey, MeshRecord& record, int& lost, VS_KEY& o
     unsigned int* faces = NULL;
     VsShowTriMeshDataRef(meshKey, 0, cubeSize, record.pointCount, record.pathCount,
         points, normals, uv, colors, colorComp, record.faceCount, faces);
-    record.pathCount = uv ? record.pathCount : 0;
-    record.colorComp = colors ? colorComp : 0;
+    record.pathCount = uv && !geometryOnly ? record.pathCount : 0;
+    if (firstUvOnly && record.pathCount > 1) record.pathCount = 1;
+    record.colorComp = colors && !geometryOnly ? colorComp : 0;
     if (record.pointCount <= 0 || record.faceCount <= 0 || !points || !faces ||
         record.pointCount > 100000000 || record.faceCount > 100000000 ||
         record.pathCount < 0 || record.pathCount > 8 || record.colorComp < 0 || record.colorComp > 4) return false;
     const bool exportSlots = hasSlots && slotCount == record.faceCount;
 
     record.points.assign(points, points + static_cast<size_t>(record.pointCount) * 3);
-    if (normals) record.normals.assign(normals, normals + static_cast<size_t>(record.pointCount) * 3);
+    if (normals && !geometryOnly) record.normals.assign(normals, normals + static_cast<size_t>(record.pointCount) * 3);
     if (record.pathCount > 0) record.uv.assign(uv, uv + static_cast<size_t>(record.pointCount) * record.pathCount * 2);
     if (record.colorComp > 0) record.colors.assign(colors, colors + static_cast<size_t>(record.pointCount) * colorComp);
     record.faces.reserve(static_cast<size_t>(record.faceCount) * 3);
@@ -1011,27 +1023,72 @@ static std::string encodeNativePath(const std::string& path) {
     return encoded;
 }
 
-static std::vector<MeshRecord> captureSelectedModels(const std::vector<VS_KEY>& selected, BridgeProgress& progress, int& lost,
-        bool withTextures = true, std::vector<AncestorTransform>* ancestors = nullptr, bool firstUvOnly = false) {
+using LocalModelTransforms = std::map<std::string, std::array<float, 16>>;
+
+class SelectedModelCapture {
+    BridgeProgress& progress;
+    int& lost;
+    bool withTextures, firstUvOnly;
+    std::vector<AncestorTransform>* ancestors;
+    LocalModelTransforms* localTransforms;
     std::vector<VS_KEY> meshes;
-    std::set<VS_KEY> visited;
-    progress.update(1, L"查找选中网格");
-    for (VS_KEY key : selected) walkMeshes(key, meshes, visited);
-    std::vector<MeshRecord> records;
+    std::vector<VS_KEY> fields;
+    size_t nextField = 0;
     size_t done = 0;
     std::map<VS_KEY, std::vector<size_t>> groups;
     std::map<VS_KEY, std::string> textureCache;
     std::set<std::string> seenAncestors;
-    for (VS_KEY key : meshes) {
+
+    void addAncestor(const std::string& path, VS_KEY key) {
+        if (!validKey(key)) return;
+        AncestorTransform ancestor;
+        ancestor.path = encodeNativePath(path);
+        if (ancestor.path.empty()) return;
+        VsShowNetTransformByKey(key, ancestor.matrix);
+        if (ancestor.matrix[15] != 1.f || !std::all_of(ancestor.matrix, ancestor.matrix + 16,
+                [](float x) { return std::isfinite(x); })) return;
+        if (localTransforms) VsShowTransformByKey(key, (*localTransforms)[ancestor.path].data());
+        ancestors->push_back(std::move(ancestor));
+    }
+
+    void addParentChain(const std::string& path) {
+        const auto root = nativeModelRootLength(path);
+        for (auto slash = path.rfind('/'); root && slash != std::string::npos && slash >= root;
+                slash = path.rfind('/', slash - 1)) {
+            const auto parent = path.substr(0, slash);
+            if (!seenAncestors.insert(parent).second) break;
+            addAncestor(parent, VsFieldExists(parent.c_str()));
+        }
+    }
+
+public:
+    std::vector<MeshRecord> records;
+    SelectedModelCapture(const std::vector<VS_KEY>& selected, BridgeProgress& indicator, int& missing,
+            bool textures, std::vector<AncestorTransform>* parents, bool oneUv, LocalModelTransforms* locals)
+        : progress(indicator), lost(missing), withTextures(textures), firstUvOnly(oneUv),
+          ancestors(parents), localTransforms(locals) {
+        std::set<VS_KEY> visited;
+        progress.update(1, L"查找选中网格");
+        for (VS_KEY key : selected) walkMeshes(key, meshes, visited, localTransforms ? &fields : nullptr);
+    }
+
+    bool step() {
+        if (nextField < fields.size()) {
+            const auto field = fields[nextField++];
+            const auto path = nativeFieldPath(field);
+            if (!path.empty() && seenAncestors.insert(path).second) {
+                addAncestor(path, field);
+                addParentChain(path);
+            }
+            return true;
+        }
+        if (done == meshes.size()) return false;
         progress.update(static_cast<int>(5 + 59 * done / meshes.size()), L"读取网格与材质");
-        ++done;
+        const auto key = meshes[done++];
         MeshRecord record;
         VS_KEY ownerKey = INVALID_KEY;
-        if (!captureMesh(key, record, lost, ownerKey, textureCache, withTextures)) continue;
-        if (firstUvOnly && record.pathCount > 1) {
-            record.pathCount = 1;
-            record.uv.resize(2ull * record.pointCount);
-        }
+        if (!captureMesh(key, record, lost, ownerKey, textureCache, withTextures,
+                         !withTextures && !ancestors, firstUvOnly)) return true;
         auto& candidates = groups[ownerKey];
         bool merged = false;
         for (size_t i : candidates) {
@@ -1042,28 +1099,25 @@ static std::vector<MeshRecord> captureSelectedModels(const std::vector<VS_KEY>& 
                 auto path = nativeFieldPath(ownerKey);
                 if (path.empty() && ownerKey != key) path = nativeFieldPath(key);
                 auto encoded = encodeNativePath(path);
-                if (!encoded.empty()) record.name = std::move(encoded);
-                const auto root = nativeModelRootLength(path);
-                for (auto slash = path.rfind('/'); root && slash != std::string::npos && slash >= root;
-                        slash = path.rfind('/', slash - 1)) {
-                    const auto parent = path.substr(0, slash);
-                    if (!seenAncestors.insert(parent).second) break;
-                    const auto parentKey = VsFieldExists(parent.c_str());
-                    if (!validKey(parentKey)) continue;
-                    AncestorTransform ancestor;
-                    ancestor.path = encodeNativePath(parent);
-                    VsShowNetTransformByKey(parentKey, ancestor.matrix);
-                    if (!ancestor.path.empty() && ancestor.matrix[15] == 1.f &&
-                            std::all_of(ancestor.matrix, ancestor.matrix + 16,
-                                [](float x) { return std::isfinite(x); }))
-                        ancestors->push_back(std::move(ancestor));
+                if (!encoded.empty()) {
+                    record.name = std::move(encoded);
+                    if (localTransforms && !localTransforms->count(record.name))
+                        VsShowTransformByKey(ownerKey, (*localTransforms)[record.name].data());
                 }
+                addParentChain(path);
             }
             candidates.push_back(records.size());
             records.push_back(std::move(record));
         }
+        return true;
     }
-    return records;
+};
+
+static std::vector<MeshRecord> captureSelectedModels(const std::vector<VS_KEY>& selected, BridgeProgress& progress, int& lost,
+        bool withTextures = true, std::vector<AncestorTransform>* ancestors = nullptr, bool firstUvOnly = false) {
+    SelectedModelCapture capture(selected, progress, lost, withTextures, ancestors, firstUvOnly, nullptr);
+    while (capture.step()) {}
+    return std::move(capture.records);
 }
 
 #include "ModelFileExport.inl"

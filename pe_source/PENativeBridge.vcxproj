@@ -34,7 +34,7 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
       <LanguageStandard>stdcpp14</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir);$(AssimpSource)\include;$(AssimpBuild)\include;$(PESdkDir);$(PESdkDir)\Plugins\PESdk\include;$(PESdkDir)\3DVision\Interface;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(AssimpSource)\include;$(AssimpSource)\contrib\rapidjson\include;$(AssimpBuild)\include;$(PESdkDir);$(PESdkDir)\Plugins\PESdk\include;$(PESdkDir)\3DVision\Interface;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;_USRDLL;_CRT_SECURE_NO_WARNINGS;FXPLUGIN_EXPORTS;VS_USE_3DGS_DLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
       <WarningLevel>Level3</WarningLevel>
