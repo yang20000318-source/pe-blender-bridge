@@ -302,54 +302,90 @@ static bool writeBinaryStl(const std::wstring& path, const std::vector<MeshRecor
     return fclose(file.release()) == 0;
 }
 
-static bool removeGlbContainerNode(const std::wstring& path) {
+static bool removeGlbContainerNode(const std::wstring& path, std::wstring* detail = nullptr) {
     // Assimp writes its one in-memory scene root as node zero. Promote its
-    // children in the GLB JSON, keeping the binary chunk at its original offset.
+    // children. Only grow the JSON chunk when the rewritten data needs it.
+    auto fail = [&](const wchar_t* why) {
+        if (detail) *detail = std::wstring(L"GLB 导出失败：") + why;
+        return false;
+    };
+    auto io = [&](const wchar_t* stage) {
+        int e = errno;
+        return fail((std::wstring(stage) + L"（系统错误 errno " + std::to_wstring(e) + L"）").c_str());
+    };
     std::unique_ptr<FILE, decltype(&fclose)> file(_wfopen(path.c_str(), L"r+b"), fclose);
-    if (!file) return false;
+    if (!file) return io(L"无法打开临时文件");
     uint32_t header[5] = {};
     if (fread(header, sizeof(uint32_t), 5, file.get()) != 5 ||
             header[0] != 0x46546c67 || header[1] != 2 || header[2] < sizeof(header) ||
-            header[3] > header[2] - sizeof(header) || header[4] != 0x4e4f534a) return false;
+            header[3] > header[2] - sizeof(header) || header[4] != 0x4e4f534a || !header[3] || header[3]%4) return fail(L"文件头或 JSON 长度无效。");
+    if (_fseeki64(file.get(),0,SEEK_END)) return io(L"检查文件大小失败");
+    const auto total = _ftelli64(file.get());
+    if (total > 0xffffffffLL) return fail(L"超过 GLB 单文件 4 GiB 限制，请分批导出。");
+    if (total != header[2]) return fail(L"临时文件长度不符，请检查磁盘可用空间。");
+    if (_fseeki64(file.get(),sizeof(header),SEEK_SET)) return io(L"定位场景描述失败");
     std::vector<char> json(header[3]);
-    if (fread(json.data(), 1, json.size(), file.get()) != json.size()) return false;
+    if (fread(json.data(), 1, json.size(), file.get()) != json.size()) return io(L"读取场景描述失败");
     rapidjson::Document doc;
-    doc.Parse<rapidjson::kParseIterativeFlag>(json.data(), json.size());
-    if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("nodes") || !doc.HasMember("scenes") ||
-            doc.HasMember("skins") || doc.HasMember("animations")) return false;
+    doc.Parse<rapidjson::kParseIterativeFlag | rapidjson::kParseFullPrecisionFlag>(json.data(), json.size());
+    if (doc.HasParseError()) return fail((L"场景 JSON 无效，偏移 " + std::to_wstring(doc.GetErrorOffset())).c_str());
+    if (!doc.IsObject() || !doc.HasMember("nodes") || !doc.HasMember("scenes") ||
+            doc.HasMember("skins") || doc.HasMember("animations")) return fail(L"场景结构不受支持");
     auto& nodes = doc["nodes"];
     auto& scenes = doc["scenes"];
-    if (!nodes.IsArray() || nodes.Size() < 2 || !scenes.IsArray() || scenes.Size() != 1) return false;
+    if (!nodes.IsArray() || nodes.Size() < 2 || !scenes.IsArray() || scenes.Size() != 1) return fail(L"节点列表为空或场景数量异常");
     auto& root = nodes[0];
     auto& scene = scenes[0];
     if (!root.IsObject() || !root.HasMember("children") || !root["children"].IsArray() ||
             root["children"].Empty() || root.HasMember("mesh") || root.HasMember("matrix") ||
             root.HasMember("translation") || root.HasMember("rotation") || root.HasMember("scale") ||
             !scene.IsObject() || !scene.HasMember("nodes") || !scene["nodes"].IsArray() ||
-            scene["nodes"].Size() != 1 || !scene["nodes"][0].IsUint() || scene["nodes"][0].GetUint() != 0) return false;
+            scene["nodes"].Size() != 1 || !scene["nodes"][0].IsUint() || scene["nodes"][0].GetUint() != 0) return fail(L"顶层节点结构异常");
     scene["nodes"].Swap(root["children"]);
     const auto remap = [&](rapidjson::Value& list) {
         for (auto& nodeIndex : list.GetArray()) {
-            if (!nodeIndex.IsUint() || nodeIndex.GetUint() == 0 || nodeIndex.GetUint() >= nodes.Size()) return false;
+            if (!nodeIndex.IsUint() || nodeIndex.GetUint() == 0 || nodeIndex.GetUint() >= nodes.Size()) return fail(L"场景节点无效");
             nodeIndex.SetUint(nodeIndex.GetUint() - 1);
         }
         return true;
     };
-    if (!remap(scene["nodes"])) return false;
+    if (!remap(scene["nodes"])) return fail(L"场景根索引无效");
     for (rapidjson::SizeType i = 1; i < nodes.Size(); ++i) {
         auto& node = nodes[i];
-        if (!node.IsObject()) return false;
-        if (node.HasMember("children") && (!node["children"].IsArray() || !remap(node["children"]))) return false;
+        if (!node.IsObject()) return fail(L"场景节点无效");
+        if (node.HasMember("children") && (!node["children"].IsArray() || !remap(node["children"]))) return fail(L"子节点索引无效");
     }
     nodes.Erase(nodes.Begin());
     rapidjson::StringBuffer buffer;
     rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-    if (!doc.Accept(writer) || buffer.GetSize() > json.size()) return false;
+    if (!doc.Accept(writer)) return fail(L"无法序列化场景数据，请检查变换和材质数值。");
+    if (buffer.GetSize() > json.size()) {
+        const uint64_t length = (uint64_t(buffer.GetSize()) + 3) & ~uint64_t(3);
+        const uint64_t delta = length - json.size();
+        if (total + delta > 0xffffffffULL) return fail(L"场景数据超过 GLB 4 GiB 限制，请分批导出。");
+        // Work on the unpublished temporary file. Copy backwards to avoid
+        // overwriting unread bytes even if the shift is smaller than a block.
+        std::vector<char> block(1024*1024);
+        const int64_t start = sizeof(header) + json.size();
+        for (int64_t end = total; end > start;) {
+            size_t count = (std::min)(block.size(), size_t(end-start));
+            end -= count;
+            if (_fseeki64(file.get(),end,SEEK_SET) || fread(block.data(),1,count,file.get()) != count)
+                return io(L"读取网格和贴图数据失败");
+            if (_fseeki64(file.get(),end+delta,SEEK_SET) || fwrite(block.data(),1,count,file.get()) != count)
+                return io(L"移动网格和贴图数据失败");
+        }
+        header[2] = uint32_t(total+delta);
+        header[3] = uint32_t(length);
+        json.resize(size_t(length));
+    }
     memcpy(json.data(), buffer.GetString(), buffer.GetSize());
     std::fill(json.begin() + buffer.GetSize(), json.end(), ' ');
-    return _fseeki64(file.get(), sizeof(header), SEEK_SET) == 0 &&
-        fwrite(json.data(), 1, json.size(), file.get()) == json.size() &&
-        fclose(file.release()) == 0;
+    if (_fseeki64(file.get(),0,SEEK_SET) || fwrite(header,1,sizeof(header),file.get()) != sizeof(header) ||
+            fwrite(json.data(),1,json.size(),file.get()) != json.size() || fflush(file.get()))
+        return io(L"保存场景描述失败");
+    if (fclose(file.release())) return io(L"关闭临时文件失败");
+    return true;
 }
 
 #ifndef PE_MODEL_EXPORT_SMOKE
@@ -420,8 +456,8 @@ static VOID CALLBACK pollModelFile(HWND, UINT, UINT_PTR timer, DWORD) {
                                 exporter.SetIOHandler(new ExportIO);
                                 if (exporter.Export(&scene, writer, utf8Path(output.c_str())) != AI_SUCCESS)
                                     error = L"导出失败。\n" + wideUtf8(exporter.GetErrorString());
-                                else if (format == ModelFileFormat::Glb && !removeGlbContainerNode(output))
-                                    error = L"无法写入 GLB 场景根节点。";
+                                else if (format == ModelFileFormat::Glb)
+                                    removeGlbContainerNode(output, &error);
                             }
                             if (error.empty() && output != path &&
                                     !MoveFileExW(output.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
@@ -471,19 +507,19 @@ static FX_PTR exportModelFile(FX_PTR) {
         return 0;
     }
     const wchar_t filters[] =
+        L"GLB · glTF 二进制 (*.glb)\0*.glb\0"
         L"Wavefront OBJ (*.obj)\0*.obj\0"
         L"Autodesk FBX (*.fbx)\0*.fbx\0"
-        L"STL · 毫米 / Z 朝上 (*.stl)\0*.stl\0"
-        L"glTF 二进制 (*.glb)\0*.glb\0";
+        L"STL · 毫米 / Z 朝上 (*.stl)\0*.stl\0";
     const struct {
         const wchar_t* extension;
         const char* exporter;
         ModelFileFormat format;
     } formats[] = {
+        {L".glb", "glb2", ModelFileFormat::Glb},
         {L".obj", "obj", ModelFileFormat::Obj},
         {L".fbx", "fbxa", ModelFileFormat::Fbx},
         {L".stl", "stlb", ModelFileFormat::Stl},
-        {L".glb", "glb2", ModelFileFormat::Glb},
     };
     wchar_t filename[32768] = {};
     OPENFILENAMEW dialog = {};
@@ -494,7 +530,7 @@ static FX_PTR exportModelFile(FX_PTR) {
     dialog.lpstrFile = filename;
     dialog.nMaxFile = ARRAYSIZE(filename);
     dialog.lpstrTitle = L"导出选中的模型";
-    dialog.lpstrDefExt = L"obj"; // Explorer-style dialog derives the extension from the selected filter.
+    dialog.lpstrDefExt = L"glb"; // Explorer-style dialog derives the extension from the selected filter.
     dialog.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&dialog)) return 0;
     const unsigned index = dialog.nFilterIndex - 1;

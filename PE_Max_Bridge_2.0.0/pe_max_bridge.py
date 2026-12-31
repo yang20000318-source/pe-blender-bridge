@@ -675,16 +675,43 @@ def _operation_error(operation, stage, path):
         return ''
 
 
+def _claim_offer(path):
+    # Each PE transfer has a unique GUID. Exclusive creation also arbitrates
+    # between two Max processes watching the same inbox.
+    _PROMPTED.add(path.name)
+    try:
+        path.with_suffix('.asked').touch(exist_ok=False)
+    except FileExistsError:
+        return False
+    except OSError:
+        _operation_error('receive', '记录提示状态失败，可手动接收', path)
+        return False
+    return path.is_file() and not path.with_suffix('.imported').exists()
+
+
+def _manual_packages():
+    candidates = []
+    for p in INBOX.glob('PEToMax_*.penb'):
+        if p.name in _IMPORTED or p.with_suffix('.imported').exists():
+            continue
+        try:
+            candidates.append((p.stat().st_mtime_ns, p))
+        except OSError:
+            continue
+    return [p for _, p in sorted(candidates, reverse=True)]
+
+
 def receive_from_pe(path=None):
     if _BUSY:
         return
     owner = _max_main_window()
     if path is None:
-        files = [p for p in sorted(INBOX.glob('PEToMax_*.penb')) if p.name not in _IMPORTED]
+        files = _manual_packages()
         if not files:
             QtWidgets.QMessageBox.information(owner,'PE 原生互导','没有待接收模型。请先在 PE 选择「发送到 3ds Max」。')
             return
         path = files[0]
+        _claim_offer(path)  # Manual retries are allowed even after a dismissal.
     stage = '读取 PE 模型包'
     try:
         with _progress('接收 PE 模型') as update:
@@ -703,12 +730,21 @@ def receive_from_pe(path=None):
         return
     _PROMPTED.add(Path(path).name)
     _IMPORTED.add(Path(path).name)
+    path = Path(path)
     try:
-        Path(path).unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
     except OSError as e:
         detail = _operation_error('receive', '清理已导入的收件包', path)
+        try:
+            path.with_suffix('.imported').touch()
+        except OSError:
+            pass
         QtWidgets.QMessageBox.warning(owner,'PE 原生互导',f'已导入 {len(nodes)} 个网格，但未能删除收件包。请勿重复导入。\n{e}{detail}')
         return
+    try:
+        path.with_suffix('.asked').unlink(missing_ok=True)
+    except OSError:
+        pass
     QtWidgets.QMessageBox.information(owner,'PE 原生互导',f'已接收 {len(nodes)} 个网格。')
 
 def _poll():
@@ -718,9 +754,8 @@ def _poll():
     names = {p.name for p in files}
     _PROMPTED.intersection_update(names)
     _IMPORTED.intersection_update(names)
-    p=next((p for p in files if p.name not in _PROMPTED),None)
+    p=next((p for p in files if p.name not in _PROMPTED and _claim_offer(p)),None)
     if p:
-        _PROMPTED.add(p.name)
         # A modal Qt dialog runs a nested event loop; don't poll again inside it.
         _TIMER.stop()
         try:

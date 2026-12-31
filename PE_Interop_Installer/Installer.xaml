@@ -109,7 +109,7 @@
         <StackPanel Margin="0,0,215,0">
           <StackPanel Orientation="Horizontal">
             <TextBlock Text="PE 三端互导" FontSize="18" FontWeight="Bold"/>
-            <TextBlock Text="安装器  2.0.16" Foreground="{StaticResource Muted}" Margin="10,0,0,1" VerticalAlignment="Bottom"/>
+            <TextBlock Text="安装器  2.0.18" Foreground="{StaticResource Muted}" Margin="10,0,0,1" VerticalAlignment="Bottom"/>
           </StackPanel>
           <DockPanel Margin="0,5,0,0">
             <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="#247752" Margin="0,0,7,0"/>
